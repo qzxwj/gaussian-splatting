@@ -68,8 +68,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_loss_for_log = 0.0
     ema_Ll1depth_for_log = 0.0
 
-    progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
+    # When stderr is redirected (nohup/tee/IDE terminal), tqdm emits \r-separated
+    # refreshes that bloat logs into giant single lines; disable it there and rely
+    # on the periodic plain-text prints below instead.
+    progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress", disable=not sys.stderr.isatty())
     first_iter += 1
+    log_csv = open(os.path.join(dataset.model_path, "train_log.csv"), "w")
+    log_csv.write("iteration,loss,l1,n_gaussians,psnr\n")
     for iteration in range(first_iter, opt.iterations + 1):
         if network_gui.conn == None:
             network_gui.try_connect()
@@ -151,6 +156,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration % 10 == 0:
                 progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{7}f}", "Depth Loss": f"{ema_Ll1depth_for_log:.{7}f}"})
                 progress_bar.update(10)
+            if iteration % 1000 == 0:
+                print("[ITER {}] Loss: {:.7f} Depth Loss: {:.7f}".format(iteration, ema_loss_for_log, ema_Ll1depth_for_log), flush=True)
             if iteration == opt.iterations:
                 progress_bar.close()
 
@@ -173,6 +180,29 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
 
+            # Representative-residual bookkeeping (stage1): re-select groups periodically
+            if opt.group_enabled and iteration % opt.rep_interval == 0:
+                from utils.grouping import group_size_stats, labels_are_consistent
+                gaussians.reorganize_groups(
+                    rep_ratio=opt.rep_ratio,
+                    fps_candidates=opt.fps_candidates,
+                    rep_min_opacity=opt.rep_min_opacity,
+                    knn_backend=opt.knn_backend,
+                    max_reps=opt.max_reps)
+                n_pts = int(gaussians.get_xyz.shape[0])
+                if not labels_are_consistent(gaussians.rep_mask, gaussians.group_id, n_pts):
+                    raise RuntimeError(
+                        f"[ITER {iteration}] grouping labels inconsistent "
+                        f"(N={n_pts}, reps={int(gaussians.rep_mask.sum())})")
+                n_g, gmin, gmean, gmax = group_size_stats(gaussians.group_id)
+                msg = (f"[ITER {iteration}] Groups: {n_g} reps={int(gaussians.rep_mask.sum())} "
+                       f"size min/mean/max={gmin}/{gmean:.1f}/{gmax} N={n_pts}")
+                print(msg, flush=True)
+                try:
+                    progress_bar.write(msg)
+                except Exception:
+                    pass
+
             # Optimizer step
             if iteration < opt.iterations:
                 gaussians.exposure_optimizer.step()
@@ -188,6 +218,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+            psnr_val = psnr(image, gt_image).mean().item()
+            log_csv.write(f"{iteration},{loss.item():.6f},{Ll1.item():.6f},{gaussians.get_xyz.shape[0]},{psnr_val:.4f}\n")
+            if iteration % 100 == 0:
+                log_csv.flush()
+    log_csv.close()
 
 def prepare_output_and_logger(args):    
     if not args.model_path:
@@ -216,6 +251,7 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
         tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
         tb_writer.add_scalar('iter_time', elapsed, iteration)
+        tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
 
     # Report test and samples of training set
     if iteration in testing_iterations:

@@ -97,6 +97,17 @@ class OptimizationParams(ParamGroup):
         self.depth_l1_weight_final = 0.01
         self.random_background = False
         self.optimizer_type = "default"
+        # Representative-Residual grouping (stage 2: tenure + VCP demote)
+        self.group_enabled = True
+        self.rep_interval = 1000
+        self.rep_ratio = 0.0625
+        self.fps_candidates = 32768
+        self.max_reps = 8192
+        self.rep_min_opacity = 0.01
+        self.knn_backend = "faiss"
+
+        self.vcp_n_views = 10
+        self.vcp_loss_thresh = 0.1
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
