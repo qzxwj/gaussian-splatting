@@ -27,9 +27,8 @@ parser.add_argument("--use_depth", action="store_true")
 parser.add_argument("--use_expcomp", action="store_true")
 parser.add_argument("--fast", action="store_true")
 parser.add_argument("--aa", action="store_true")
-
-
-
+parser.add_argument("--gpu", type=int, nargs="+", default=[0],
+                    help="GPU index list, e.g. --gpu 0 4 7")
 
 args, _ = parser.parse_known_args()
 
@@ -44,9 +43,44 @@ if not args.skip_training or not args.skip_rendering:
     parser.add_argument("--tanksandtemples", "-tat", required=True, type=str)
     parser.add_argument("--deepblending", "-db", required=True, type=str)
     args = parser.parse_args()
+
+gpu_list = args.gpu
+cmd_list = []
+cmd_idx = 0
+m360_timing = tandt_timing = db_timing = 0.0
+
+
+def next_gpu():
+    global cmd_idx
+    gpu = gpu_list[cmd_idx % len(gpu_list)]
+    cmd_idx += 1
+    return gpu
+
+
+def add_cmd(cmd):
+    gpu = next_gpu()
+    full = f"CUDA_VISIBLE_DEVICES={gpu} {cmd}"
+    cmd_list.append(full)
+    return full
+
+
+def run_cmds(cmds):
+    for cmd in cmds:
+        print(f">>> {cmd}")
+        exit_code = os.system(cmd)
+        if exit_code != 0:
+            raise SystemExit(f"Command failed with exit code {exit_code}: {cmd}")
+
+
+train_m360_cmds = []
+train_tandt_cmds = []
+train_db_cmds = []
+render_cmds = []
+metric_cmds = []
+
 if not args.skip_training:
     common_args = " --disable_viewer --quiet --eval --test_iterations -1 "
-    
+
     if args.aa:
         common_args += " --antialiasing "
     if args.use_depth:
@@ -58,29 +92,18 @@ if not args.skip_training:
     if args.fast:
         common_args += " --optimizer_type sparse_adam "
 
-    start_time = time.time()
     for scene in mipnerf360_outdoor_scenes:
         source = args.mipnerf360 + "/" + scene
-        os.system("python train.py -s " + source + " -i images_4 -m " + args.output_path + "/" + scene + common_args)
+        train_m360_cmds.append(add_cmd("python train.py -s " + source + " -i images_4 -m " + args.output_path + "/" + scene + common_args))
     for scene in mipnerf360_indoor_scenes:
         source = args.mipnerf360 + "/" + scene
-        os.system("python train.py -s " + source + " -i images_2 -m " + args.output_path + "/" + scene + common_args)
-    m360_timing = (time.time() - start_time)/60.0
-
-    start_time = time.time()
+        train_m360_cmds.append(add_cmd("python train.py -s " + source + " -i images_2 -m " + args.output_path + "/" + scene + common_args))
     for scene in tanks_and_temples_scenes:
         source = args.tanksandtemples + "/" + scene
-        os.system("python train.py -s " + source + " -m " + args.output_path + "/" + scene + common_args)
-    tandt_timing = (time.time() - start_time)/60.0
-
-    start_time = time.time()
+        train_tandt_cmds.append(add_cmd("python train.py -s " + source + " -m " + args.output_path + "/" + scene + common_args))
     for scene in deep_blending_scenes:
         source = args.deepblending + "/" + scene
-        os.system("python train.py -s " + source + " -m " + args.output_path + "/" + scene + common_args)
-    db_timing = (time.time() - start_time)/60.0
-
-with open(os.path.join(args.output_path,"timing.txt"), 'w') as file:
-    file.write(f"m360: {m360_timing} minutes \n tandt: {tandt_timing} minutes \n db: {db_timing} minutes\n")
+        train_db_cmds.append(add_cmd("python train.py -s " + source + " -m " + args.output_path + "/" + scene + common_args))
 
 if not args.skip_rendering:
     all_sources = []
@@ -92,21 +115,51 @@ if not args.skip_rendering:
         all_sources.append(args.tanksandtemples + "/" + scene)
     for scene in deep_blending_scenes:
         all_sources.append(args.deepblending + "/" + scene)
-    
+
     common_args = " --quiet --eval --skip_train"
-    
+
     if args.aa:
         common_args += " --antialiasing "
     if args.use_expcomp:
         common_args += " --train_test_exp "
 
     for scene, source in zip(all_scenes, all_sources):
-        os.system("python render.py --iteration 7000 -s " + source + " -m " + args.output_path + "/" + scene + common_args)
-        os.system("python render.py --iteration 30000 -s " + source + " -m " + args.output_path + "/" + scene + common_args)
+        render_cmds.append(add_cmd("python render.py --iteration 7000 -s " + source + " -m " + args.output_path + "/" + scene + common_args))
+        render_cmds.append(add_cmd("python render.py --iteration 30000 -s " + source + " -m " + args.output_path + "/" + scene + common_args))
 
 if not args.skip_metrics:
     scenes_string = ""
     for scene in all_scenes:
         scenes_string += "\"" + args.output_path + "/" + scene + "\" "
+    metric_cmds.append(add_cmd("python metrics.py -m " + scenes_string))
 
-    os.system("python metrics.py -m " + scenes_string)
+script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_full_eval.sh")
+with open(script_path, "w") as f:
+    f.write("#!/bin/bash\n")
+    for cmd in cmd_list:
+        f.write(cmd + "\n")
+print(f"Wrote {len(cmd_list)} commands to {script_path} (gpus={gpu_list})")
+
+os.makedirs(args.output_path, exist_ok=True)
+
+if not args.skip_training:
+    start_time = time.time()
+    run_cmds(train_m360_cmds)
+    m360_timing = (time.time() - start_time) / 60.0
+
+    start_time = time.time()
+    run_cmds(train_tandt_cmds)
+    tandt_timing = (time.time() - start_time) / 60.0
+
+    start_time = time.time()
+    run_cmds(train_db_cmds)
+    db_timing = (time.time() - start_time) / 60.0
+
+    with open(os.path.join(args.output_path, "timing.txt"), 'w') as file:
+        file.write(f"m360: {m360_timing} minutes \n tandt: {tandt_timing} minutes \n db: {db_timing} minutes\n")
+
+if not args.skip_rendering:
+    run_cmds(render_cmds)
+
+if not args.skip_metrics:
+    run_cmds(metric_cmds)

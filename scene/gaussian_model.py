@@ -17,7 +17,7 @@ import os
 import json
 from utils.system_utils import mkdir_p
 from plyfile import PlyData, PlyElement
-from utils.sh_utils import RGB2SH
+from utils.sh_utils import RGB2SH, SH2RGB
 from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
@@ -64,8 +64,8 @@ class GaussianModel:
         self.percent_dense = 0
         self.spatial_lr_scale = 0
         self.coverage_radius = None
-        self.rep_mask = torch.empty(0, dtype=torch.uint8, device="cuda")
-        self.group_id = torch.empty(0, dtype=torch.int32, device="cuda")
+        self.is_sketchgs = torch.empty(0, dtype=torch.bool)
+        self.cluster_id = torch.empty(0, dtype=torch.int32)
         self.setup_functions()
 
     def capture(self):
@@ -82,27 +82,35 @@ class GaussianModel:
             self.denom,
             self.optimizer.state_dict(),
             self.spatial_lr_scale,
-            self.rep_mask,
-            self.group_id,
+            self.is_sketchgs,
+            self.cluster_id,
             self.coverage_radius,
         )
     
     def restore(self, model_args, training_args):
-        (self.active_sh_degree, 
-        self._xyz, 
-        self._features_dc, 
+        (self.active_sh_degree,
+        self._xyz,
+        self._features_dc,
         self._features_rest,
-        self._scaling, 
-        self._rotation, 
+        self._scaling,
+        self._rotation,
         self._opacity,
-        self.max_radii2D, 
-        xyz_gradient_accum, 
+        self.max_radii2D,
+        xyz_gradient_accum,
         denom,
-        opt_dict, 
+        opt_dict,
         self.spatial_lr_scale,
-        self.rep_mask,
-        self.group_id,
+        label_mask,
+        label_id,
         self.coverage_radius) = model_args
+        label_mask = label_mask.bool()
+        label_id = label_id.to(torch.int32)
+        if bool((label_id >= 0).all()) and int(label_mask.sum().item()) != int(torch.unique(label_id).numel()):
+            self.is_sketchgs = torch.ones_like(label_mask, dtype=torch.bool)
+            self.cluster_id = label_id
+        else:
+            self.is_sketchgs = label_mask
+            self.cluster_id = label_id
         self.training_setup(training_args)
         self.xyz_gradient_accum = xyz_gradient_accum
         self.denom = denom
@@ -186,43 +194,36 @@ class GaussianModel:
 
         # Unused; kept so old checkpoints that unpack coverage_radius still load.
         self.coverage_radius = 1.0
-        self.reorganize_groups()
-
-    def _repair_reps(self):
-        from utils.grouping import repair_missing_representatives
-        self.rep_mask, self.group_id, pick = repair_missing_representatives(
-            self.get_xyz.detach(),
-            self.group_id,
-            self.rep_mask,
-            self.get_opacity.detach().reshape(-1),
-            min_opacity=getattr(self, "rep_min_opacity", 0.01),
+        # Grouping uses the training configuration and starts from train.py.
+        self.is_sketchgs = torch.zeros(
+            self.get_xyz.shape[0], dtype=torch.bool, device="cuda"
+        )
+        self.cluster_id = torch.full(
+            (self.get_xyz.shape[0],), -1, dtype=torch.int32, device="cuda"
         )
 
-    def reorganize_groups(self, rep_ratio=0.0625, fps_candidates=32768,
-                          rep_min_opacity=0.01, knn_backend="faiss", max_reps=8192,
-                          iteration=0):
-        """Global FPS re-select of representatives (stage1 bookkeeping)."""
-        from utils.grouping import build_groups
+    def _grouping_inputs(self):
+        colors = torch.clamp(SH2RGB(self._features_dc[:, 0, :].detach()), 0.0, 1.0)
+        return (
+            self.get_xyz.detach(),
+            colors,
+            self.get_scaling.detach(),
+            self.get_rotation.detach(),
+            self.get_opacity.detach().reshape(-1, 1),
+        )
+
+    def reorganize_groups(self, config=None, iteration=0):
+        """Recompute DBSCAN + polynomial SketchGS/PatchGS labels."""
+        from utils.grouping import build_sketch_patch_groups
         with torch.no_grad():
-            opacity = self.get_opacity.detach().reshape(-1)
-            self.rep_mask, self.group_id, _ = build_groups(
-                self.get_xyz.detach(),
-                opacity,
-                rep_ratio=rep_ratio,
-                fps_candidates=fps_candidates,
-                min_opacity=rep_min_opacity,
-                knn_backend=knn_backend,
-                max_reps=max_reps,
+            self.is_sketchgs, self.cluster_id, info = build_sketch_patch_groups(
+                *self._grouping_inputs(), config=config
             )
+        return info
 
     def training_setup(self, training_args):
         self.percent_dense = training_args.percent_dense
-        self.rep_ratio = getattr(training_args, "rep_ratio", 0.0625)
-        self.fps_candidates = getattr(training_args, "fps_candidates", 32768)
-        self.max_reps = getattr(training_args, "max_reps", 8192)
-        self.rep_min_opacity = getattr(training_args, "rep_min_opacity", 0.01)
-        self.knn_backend = getattr(training_args, "knn_backend", "faiss")
-        self.rep_interval = getattr(training_args, "rep_interval", 1000)
+        self.group_interval = getattr(training_args, "group_interval", 1000)
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
 
@@ -280,9 +281,8 @@ class GaussianModel:
             l.append('scale_{}'.format(i))
         for i in range(self._rotation.shape[1]):
             l.append('rot_{}'.format(i))
-        # Representative-residual bookkeeping (f4 stores ints exactly up to 2^24)
-        l.append('rep_mask')
-        l.append('group_id')
+        l.append('is_sketchgs')
+        l.append('cluster_id')
         return l
 
     def save_ply(self, path):
@@ -299,9 +299,9 @@ class GaussianModel:
         dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
 
         elements = np.empty(xyz.shape[0], dtype=dtype_full)
-        rep_mask = self.rep_mask.detach().cpu().numpy().astype(np.float32).reshape(-1, 1)
-        group_id = self.group_id.detach().cpu().numpy().astype(np.float32).reshape(-1, 1)
-        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation, rep_mask, group_id), axis=1)
+        is_sketchgs = self.is_sketchgs.detach().cpu().numpy().astype(np.float32).reshape(-1, 1)
+        cluster_id = self.cluster_id.detach().cpu().numpy().astype(np.float32).reshape(-1, 1)
+        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation, is_sketchgs, cluster_id), axis=1)
         elements[:] = list(map(tuple, attributes))
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(path)
@@ -355,14 +355,17 @@ class GaussianModel:
         for idx, attr_name in enumerate(rot_names):
             rots[:, idx] = np.asarray(plydata.elements[0][attr_name])
 
-        # Representative-residual bookkeeping; fall back to defaults when the
-        # ply was saved without these attributes (backward compatibility).
-        if "rep_mask" in plydata.elements[0].properties:
-            rep_mask = np.asarray(plydata.elements[0]["rep_mask"])[..., np.newaxis].astype(np.float32)
+        names = {p.name for p in plydata.elements[0].properties}
+        if "is_sketchgs" in names and "cluster_id" in names:
+            is_sketchgs = np.asarray(plydata.elements[0]["is_sketchgs"])[..., np.newaxis].astype(np.float32)
+            cluster_id = np.asarray(plydata.elements[0]["cluster_id"])[..., np.newaxis].astype(np.float32)
+        elif "rep_mask" in names and "group_id" in names:
             group_id = np.asarray(plydata.elements[0]["group_id"])[..., np.newaxis].astype(np.float32)
+            is_sketchgs = np.ones((xyz.shape[0], 1), dtype=np.float32)
+            cluster_id = group_id
         else:
-            rep_mask = np.zeros((xyz.shape[0], 1), dtype=np.float32)
-            group_id = np.arange(xyz.shape[0], dtype=np.float32)[..., np.newaxis]
+            is_sketchgs = np.zeros((xyz.shape[0], 1), dtype=np.float32)
+            cluster_id = np.full((xyz.shape[0], 1), -1, dtype=np.float32)
         self._xyz = nn.Parameter(torch.tensor(xyz, dtype=torch.float, device="cuda").requires_grad_(True))
         self._features_dc = nn.Parameter(torch.tensor(features_dc, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
         self._features_rest = nn.Parameter(torch.tensor(features_extra, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
@@ -371,10 +374,10 @@ class GaussianModel:
         self._rotation = nn.Parameter(torch.tensor(rots, dtype=torch.float, device="cuda").requires_grad_(True))
 
         self.active_sh_degree = self.max_sh_degree
-        self.rep_mask = torch.from_numpy(rep_mask).squeeze(-1).to(torch.uint8).cuda()
-        self.group_id = torch.from_numpy(group_id).squeeze(-1).to(torch.int32).cuda()
+        self.is_sketchgs = torch.from_numpy(is_sketchgs).squeeze(-1).bool().cuda()
+        self.cluster_id = torch.from_numpy(cluster_id).squeeze(-1).to(torch.int32).cuda()
         from utils.grouping import labels_are_consistent
-        if not labels_are_consistent(self.rep_mask, self.group_id, self._xyz.shape[0]):
+        if not labels_are_consistent(self.is_sketchgs, self.cluster_id, self._xyz.shape[0]):
             self.reorganize_groups()
 
     def replace_tensor_to_optimizer(self, tensor, name):
@@ -427,9 +430,8 @@ class GaussianModel:
         self.max_radii2D = self.max_radii2D[valid_points_mask]
         if getattr(self, "tmp_radii", None) is not None and self.tmp_radii.shape[0] == valid_points_mask.shape[0]:
             self.tmp_radii = self.tmp_radii[valid_points_mask]
-        self.rep_mask = self.rep_mask[valid_points_mask]
-        self.group_id = self.group_id[valid_points_mask]
-        self._repair_reps()
+        self.is_sketchgs = self.is_sketchgs[valid_points_mask]
+        self.cluster_id = self.cluster_id[valid_points_mask]
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
@@ -453,7 +455,7 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii, new_rep_mask, new_group_id):
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii, new_is_sketchgs, new_cluster_id):
         d = {"xyz": new_xyz,
         "f_dc": new_features_dc,
         "f_rest": new_features_rest,
@@ -470,20 +472,26 @@ class GaussianModel:
         self._rotation = optimizable_tensors["rotation"]
 
         self.tmp_radii = torch.cat((self.tmp_radii, new_tmp_radii))
-        self.rep_mask = torch.cat((self.rep_mask, new_rep_mask))
-        self.group_id = torch.cat((self.group_id, new_group_id))
+        self.is_sketchgs = torch.cat((self.is_sketchgs, new_is_sketchgs))
+        self.cluster_id = torch.cat((self.cluster_id, new_cluster_id))
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
-    def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
+    def densify_and_split(self, grads, grad_threshold, scene_extent, N=2, vcd_mask=None):
         n_init_points = self.get_xyz.shape[0]
         padded_grad = torch.zeros((n_init_points), device="cuda")
         padded_grad[:grads.shape[0]] = grads.squeeze()
         selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
                                               torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
+        # After clone, only the original N points may split; pad so new clones stay False.
+        if vcd_mask is not None:
+            padded_vcd = torch.zeros((n_init_points,), device="cuda", dtype=torch.bool)
+            padded_vcd[:vcd_mask.shape[0]] = vcd_mask
+            selected_pts_mask = torch.logical_and(selected_pts_mask, padded_vcd)
 
+        n_split = int(selected_pts_mask.sum().item())
         stds = self.get_scaling[selected_pts_mask].repeat(N,1)
         means =torch.zeros((stds.size(0), 3),device="cuda")
         samples = torch.normal(mean=means, std=stds)
@@ -495,21 +503,25 @@ class GaussianModel:
         new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
         new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
         new_tmp_radii = self.tmp_radii[selected_pts_mask].repeat(N)
-        n_new = int(selected_pts_mask.sum().item()) * N
-        new_rep_mask = torch.zeros(n_new, dtype=torch.uint8, device="cuda")
-        new_group_id = self.group_id[selected_pts_mask].repeat(N)
+        n_new = n_split * N
+        new_is_sketchgs = self.is_sketchgs[selected_pts_mask].repeat(N)
+        new_cluster_id = self.cluster_id[selected_pts_mask].repeat(N)
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tmp_radii, new_rep_mask, new_group_id)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tmp_radii, new_is_sketchgs, new_cluster_id)
 
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(n_new, device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
+        return n_split
 
-    def densify_and_clone(self, grads, grad_threshold, scene_extent):
+    def densify_and_clone(self, grads, grad_threshold, scene_extent, vcd_mask=None):
         # Extract points that satisfy the gradient condition
         selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
                                               torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
-        
+        if vcd_mask is not None:
+            selected_pts_mask = torch.logical_and(selected_pts_mask, vcd_mask)
+
+        n_clone = int(selected_pts_mask.sum().item())
         new_xyz = self._xyz[selected_pts_mask]
         new_features_dc = self._features_dc[selected_pts_mask]
         new_features_rest = self._features_rest[selected_pts_mask]
@@ -518,19 +530,36 @@ class GaussianModel:
         new_rotation = self._rotation[selected_pts_mask]
 
         new_tmp_radii = self.tmp_radii[selected_pts_mask]
-        new_rep_mask = torch.zeros(selected_pts_mask.sum(), dtype=torch.uint8, device="cuda")
-        new_group_id = self.group_id[selected_pts_mask]
+        new_is_sketchgs = self.is_sketchgs[selected_pts_mask]
+        new_cluster_id = self.cluster_id[selected_pts_mask]
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii, new_rep_mask, new_group_id)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii, new_is_sketchgs, new_cluster_id)
+        return n_clone
 
-    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii):
+    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii, vcd_score=None, vcd_tau_d=5.0):
         from utils.grouping import labels_are_consistent
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
+        vcd_mask = None
+        stats = {"n_selected": 0, "n_clone": 0, "n_split": 0, "s_d_median": None, "s_d_max": None}
+        if vcd_score is not None:
+            vcd_score = vcd_score.reshape(-1)
+            n_pts = int(grads.shape[0])
+            if int(vcd_score.shape[0]) != n_pts:
+                raise ValueError(
+                    f"vcd_score length {int(vcd_score.shape[0])} != N={n_pts}"
+                )
+            vcd_mask = vcd_score > vcd_tau_d
+            stats["s_d_median"] = float(vcd_score.median().item())
+            stats["s_d_max"] = float(vcd_score.max().item())
+
         self.tmp_radii = radii
-        self.densify_and_clone(grads, max_grad, extent)
-        self.densify_and_split(grads, max_grad, extent)
+        n_clone = self.densify_and_clone(grads, max_grad, extent, vcd_mask=vcd_mask)
+        n_split = self.densify_and_split(grads, max_grad, extent, vcd_mask=vcd_mask)
+        stats["n_clone"] = n_clone
+        stats["n_split"] = n_split
+        stats["n_selected"] = n_clone + n_split
 
         prune_mask = (self.get_opacity < min_opacity).squeeze()
         if max_screen_size:
@@ -538,12 +567,12 @@ class GaussianModel:
             big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
             prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
         self.prune_points(prune_mask)
-        if not labels_are_consistent(self.rep_mask, self.group_id, self.get_xyz.shape[0]):
+        if not labels_are_consistent(self.is_sketchgs, self.cluster_id, self.get_xyz.shape[0]):
             raise RuntimeError("grouping labels inconsistent after densify_and_prune")
-        tmp_radii = self.tmp_radii
         self.tmp_radii = None
 
         torch.cuda.empty_cache()
+        return stats
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)

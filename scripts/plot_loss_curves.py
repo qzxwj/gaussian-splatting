@@ -2,7 +2,7 @@
 
 Usage:
     python scripts/plot_loss_curves.py \
-        --csv eval/stage1_seed0/train/train_log.csv:stage1:#3498db \
+        --csv outputs/dbscan_run/train_log.csv:dbscan:#3498db \
         [--csv <path>:<name>:<color> ...] \
         --window 500 --out eval/loss_smooth.png
 
@@ -48,16 +48,19 @@ def _get(row, *names):
 
 
 def read_csv(path):
-    it, loss, n, psnr = [], [], [], []
+    it, loss, l1, n, psnr = [], [], [], [], []
     with open(path) as f:
         reader = csv.DictReader(f)
         for row in reader:
             it.append(int(row["iteration"]))
             loss.append(float(row["loss"]))
-            n.append(int(_get(row, "n_gaussians", "num_gaussians")))
+            l1.append(float(row.get("l1_loss", row.get("L1", "0.0"))))
+            # Support both 'num_gaussians' (baseline) and 'n_gaussians' (change-splatting)
+            gaussians_col = _get(row, "num_gaussians", "n_gaussians", "N")
+            n.append(int(gaussians_col) if gaussians_col is not None else 0)
             pv = _get(row, "psnr")
             psnr.append(float(pv) if pv is not None else float("nan"))
-    return np.array(it), np.array(loss), np.array(n), np.array(psnr)
+    return np.array(it), np.array(loss), np.array(l1), np.array(n), np.array(psnr)
 
 
 def parse_entry(s):
@@ -87,19 +90,22 @@ def main():
         path, name, color = parse_entry(entry)
         if color is None:
             color = default_colors[i % len(default_colors)]
-        it, loss, n, psnr = read_csv(path)
+        it, loss, l1_loss, n, psnr = read_csv(path)
+
         # left: loss (raw faint + smooth bold)
         ax_loss.plot(it, loss, color=color, alpha=0.25, lw=0.6)
         ax_loss.plot(it, smooth(loss, args.window), color=color, lw=2.0,
-                     label=f"{name} (smooth)")
+                     label=name)
+
         # middle: number of gaussians
         ax_n.plot(it, n, color=color, lw=1.5, label=name)
+
         # right: psnr (raw faint + smooth bold) if present
         if not np.all(np.isnan(psnr)):
             any_psnr = True
             ax_psnr.plot(it, psnr, color=color, alpha=0.25, lw=0.6)
             ax_psnr.plot(it, smooth(psnr, args.window), color=color, lw=2.0,
-                         label=f"{name} (smooth)")
+                         label=name)
 
     ax_loss.set_xlabel("iteration")
     ax_loss.set_ylabel("loss")

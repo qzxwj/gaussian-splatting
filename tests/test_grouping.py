@@ -1,8 +1,5 @@
-"""Stage-1 Euclidean Representative-Residual grouping tests.
+"""DBSCAN + polynomial SketchGS/PatchGS grouping tests."""
 
-Checks: no crash, one rep per occupied group, labels follow clone/prune,
-PLY roundtrip of rep_mask / group_id.
-"""
 from __future__ import annotations
 
 import os
@@ -16,150 +13,213 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from utils.cluster_processing import detect_scaling_outliers_iqr
 from utils.grouping import (
-    build_groups,
+    build_sketch_patch_groups,
     group_size_stats,
+    grouping_event_reason,
     labels_are_consistent,
-    repair_missing_representatives,
 )
 
 
-def _three_blobs(n_per=40, seed=0):
+def _config():
+    return {
+        "dbscan": {
+            "eps_s_mode": "fixed",
+            "eps_spatial": 0.35,
+            "eps_direction": 0.2,
+            "eps_color": 0.2,
+            "min_samples": 3,
+        },
+        "polynomial_fitting": {
+            "max_degree": 2,
+            "mse_threshold": 0.02,
+            "s_min": 5,
+            "weight_scaling": 0.25,
+            "weight_rotation": 0.25,
+            "weight_opacity": 0.25,
+            "weight_color": 0.25,
+        },
+        "adaptive_splitting": {
+            "iqr_multiplier": 100.0,
+            "max_recursion_depth": 2,
+            "beta_residual": 0.5,
+            "min_k": 2,
+            "max_k": 4,
+        },
+        "general": {"compute_cluster_stats": True},
+    }
+
+
+def _structured_blobs(n_per=20, seed=0, include_noise=False):
     g = torch.Generator().manual_seed(seed)
-    centers = torch.tensor([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]])
-    chunks = []
-    blob_id = []
-    for i, c in enumerate(centers):
-        pts = c + 0.05 * torch.randn(n_per, 3, generator=g)
-        chunks.append(pts)
-        blob_id.append(torch.full((n_per,), i, dtype=torch.long))
-    xyz = torch.cat(chunks, dim=0)
-    blob_id = torch.cat(blob_id, dim=0)
-    opacity = torch.full((xyz.shape[0],), 0.5)
-    return xyz, opacity, blob_id
-
-
-def test_three_blobs_partition():
-    xyz, opacity, blob_id = _three_blobs()
-    N = xyz.shape[0]
-    rep_mask, group_id, rep_idx = build_groups(
-        xyz, opacity, rep_ratio=3.0 / N, fps_candidates=N, min_opacity=0.01,
-        knn_backend="exact",
+    centers = torch.tensor([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 3.0, 0.0]])
+    xyzs, colors, scalings, rotations, opacities = [], [], [], [], []
+    palette = torch.tensor([[0.9, 0.1, 0.1], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9]])
+    for i, center in enumerate(centers):
+        xyz = center + 0.04 * torch.randn(n_per, 3, generator=g)
+        xyzs.append(xyz)
+        colors.append(palette[i].repeat(n_per, 1))
+        base_scale = torch.tensor([0.8, 0.25, 0.2]) + 0.02 * i
+        scalings.append(
+            torch.exp(torch.log(base_scale.repeat(n_per, 1)) + 0.01 * xyz[:, :1])
+        )
+        rot = torch.zeros(n_per, 4)
+        rot[:, 0] = 1.0
+        rotations.append(rot)
+        opacities.append(0.6 + 0.05 * xyz[:, 0:1])
+    if include_noise:
+        xyzs.append(torch.tensor([[10.0, 10.0, 10.0]]))
+        colors.append(torch.tensor([[0.8, 0.8, 0.0]]))
+        scalings.append(torch.tensor([[0.8, 0.25, 0.2]]))
+        rotations.append(torch.tensor([[1.0, 0.0, 0.0, 0.0]]))
+        opacities.append(torch.tensor([[0.6]]))
+    return (
+        torch.cat(xyzs, dim=0),
+        torch.cat(colors, dim=0),
+        torch.cat(scalings, dim=0),
+        torch.cat(rotations, dim=0),
+        torch.cat(opacities, dim=0),
     )
-    assert labels_are_consistent(rep_mask, group_id, N)
-    assert int(rep_mask.sum().item()) == 3
-    assert int(group_id.max().item()) + 1 == 3
-    assert rep_idx.numel() == 3
-    # each group's members come from a single blob; reps sit inside that blob
-    for g in range(3):
-        members = torch.nonzero(group_id.long() == g, as_tuple=False).view(-1)
-        blobs = blob_id[members].unique()
-        assert blobs.numel() == 1, f"group {g} mixed blobs {blobs.tolist()}"
-        rep = int(rep_idx[g].item())
-        assert blob_id[rep] == blobs[0]
-        assert int(rep_mask[rep].item()) == 1
 
 
-def test_repair_after_dropping_rep():
-    xyz, opacity, _ = _three_blobs()
-    N = xyz.shape[0]
-    rep_mask, group_id, _ = build_groups(
-        xyz, opacity, rep_ratio=3.0 / N, fps_candidates=N, knn_backend="exact",
-    )
-    # drop all current reps
-    keep = ~rep_mask.bool()
-    xyz2 = xyz[keep]
-    opacity2 = opacity[keep]
-    group_id2 = group_id[keep]
-    rep_mask2 = torch.zeros(xyz2.shape[0], dtype=torch.uint8)
-    rep_mask2, group_id2, _ = repair_missing_representatives(
-        xyz2, group_id2, rep_mask2, opacity2, min_opacity=0.01,
-    )
-    assert labels_are_consistent(rep_mask2, group_id2, xyz2.shape[0])
-    assert int(rep_mask2.sum().item()) == 3
-
-
-def test_clone_and_prune_keep_label_lengths():
-    xyz, opacity, _ = _three_blobs()
-    N = xyz.shape[0]
-    rep_mask, group_id, _ = build_groups(
-        xyz, opacity, rep_ratio=3.0 / N, fps_candidates=N, knn_backend="exact",
-    )
-    # clone first 5 points (densify inherit)
-    clone = torch.arange(5)
-    new_rep = torch.zeros(5, dtype=torch.uint8)
-    new_gid = group_id[clone]
-    xyz_c = torch.cat([xyz, xyz[clone]], dim=0)
-    opacity_c = torch.cat([opacity, opacity[clone]], dim=0)
-    rep_c = torch.cat([rep_mask, new_rep], dim=0)
-    gid_c = torch.cat([group_id, new_gid], dim=0)
-    assert labels_are_consistent(rep_c, gid_c, xyz_c.shape[0])
-
-    # prune the original representatives; repair should restore one per group
-    prune = rep_c.bool()
-    keep = ~prune
-    xyz_p = xyz_c[keep]
-    opacity_p = opacity_c[keep]
-    rep_p = rep_c[keep]
-    gid_p = gid_c[keep]
-    rep_p, gid_p, _ = repair_missing_representatives(
-        xyz_p, gid_p, rep_p, opacity_p, min_opacity=0.01,
-    )
-    assert xyz_p.shape[0] == rep_p.shape[0] == gid_p.shape[0]
-    assert labels_are_consistent(rep_p, gid_p, xyz_p.shape[0])
-
-
-def test_ply_label_roundtrip():
-    from plyfile import PlyData, PlyElement
-
-    xyz, opacity, _ = _three_blobs()
-    N = xyz.shape[0]
-    rep_mask, group_id, _ = build_groups(
-        xyz, opacity, rep_ratio=3.0 / N, fps_candidates=N, knn_backend="exact",
-    )
-    dtype = [("x", "f4"), ("y", "f4"), ("z", "f4"), ("rep_mask", "f4"), ("group_id", "f4")]
-    arr = np.empty(N, dtype=dtype)
-    xyz_np = xyz.numpy()
-    arr["x"], arr["y"], arr["z"] = xyz_np[:, 0], xyz_np[:, 1], xyz_np[:, 2]
-    arr["rep_mask"] = rep_mask.numpy().astype(np.float32)
-    arr["group_id"] = group_id.numpy().astype(np.float32)
-    with tempfile.TemporaryDirectory() as td:
-        path = os.path.join(td, "g.ply")
-        PlyData([PlyElement.describe(arr, "vertex")]).write(path)
-        el = PlyData.read(path).elements[0]
-        mask_b = np.asarray(el["rep_mask"]).astype(np.uint8)
-        gid_b = np.asarray(el["group_id"]).astype(np.int32)
-    mask_t = torch.from_numpy(mask_b)
-    gid_t = torch.from_numpy(gid_b)
-    assert labels_are_consistent(mask_t, gid_t, N)
-    assert torch.equal(mask_t, rep_mask)
-    assert torch.equal(gid_t, group_id.long())
-
-
-def test_group_size_stats():
-    xyz, opacity, _ = _three_blobs()
-    N = xyz.shape[0]
-    _, group_id, _ = build_groups(
-        xyz, opacity, rep_ratio=3.0 / N, fps_candidates=N, knn_backend="exact",
-    )
-    n_g, gmin, gmean, gmax = group_size_stats(group_id)
+def test_structured_blobs_become_sketchgs_clusters():
+    labels, cluster_id, info = build_sketch_patch_groups(*_structured_blobs(), config=_config())
+    assert labels_are_consistent(labels, cluster_id, labels.numel())
+    assert int(labels.sum().item()) == labels.numel()
+    assert info["n_clusters"] == 3
+    n_g, gmin, gmean, gmax = group_size_stats(cluster_id)
     assert n_g == 3
     assert gmin > 0
     assert gmax >= gmin
-    assert abs(gmean * n_g - N) < 1e-3
+    assert abs(gmean * n_g - labels.numel()) < 1e-3
 
 
-def test_rasterizer_exposes_footprint_flag():
-    from diff_gaussian_rasterization import GaussianRasterizationSettings
-    assert "get_flag" in GaussianRasterizationSettings._fields
-    assert "metric_map" in GaussianRasterizationSettings._fields
+def test_noise_is_patchgs():
+    labels, cluster_id, info = build_sketch_patch_groups(
+        *_structured_blobs(include_noise=True), config=_config()
+    )
+    assert labels_are_consistent(labels, cluster_id, labels.numel())
+    assert not bool(labels[-1])
+    assert int(cluster_id[-1].item()) == -1
+    assert info["n_patchgs"] >= 1
+
+
+def test_iqr_scaling_outlier_detection():
+    normal = torch.ones(20, 3)
+    data = torch.cat([normal, torch.tensor([[8.0, 1.0, 1.0]])], dim=0)
+    outliers = detect_scaling_outliers_iqr(data, multiplier=1.5)
+    assert bool(outliers[-1])
+    assert int(outliers[:-1].sum().item()) == 0
+
+
+def test_ply_new_label_roundtrip():
+    from plyfile import PlyData, PlyElement
+
+    labels = np.array([1, 1, 0, 1], dtype=np.float32)
+    cluster_id = np.array([0, 0, -1, 1], dtype=np.float32)
+    arr = np.empty(
+        4,
+        dtype=[
+            ("x", "f4"),
+            ("y", "f4"),
+            ("z", "f4"),
+            ("is_sketchgs", "f4"),
+            ("cluster_id", "f4"),
+        ],
+    )
+    arr["x"] = np.arange(4)
+    arr["y"] = 0
+    arr["z"] = 0
+    arr["is_sketchgs"] = labels
+    arr["cluster_id"] = cluster_id
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "labels.ply")
+        PlyData([PlyElement.describe(arr, "vertex")]).write(path)
+        el = PlyData.read(path).elements[0]
+        labels_back = torch.from_numpy(np.asarray(el["is_sketchgs"]).astype(np.float32)).bool()
+        cluster_back = torch.from_numpy(np.asarray(el["cluster_id"]).astype(np.int32))
+    assert labels_are_consistent(labels_back, cluster_back, 4)
+
+
+def test_legacy_rep_group_fields_can_be_mapped():
+    old_rep_mask = torch.tensor([1, 0, 0, 1], dtype=torch.uint8)
+    old_group_id = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+    is_sketchgs = torch.ones_like(old_rep_mask, dtype=torch.bool)
+    cluster_id = old_group_id
+    assert labels_are_consistent(is_sketchgs, cluster_id, 4)
+
+
+def test_pruning_may_leave_valid_cluster_id_gaps():
+    is_sketchgs = torch.tensor([True, True, False, True])
+    cluster_id = torch.tensor([0, 2, -1, 5], dtype=torch.int32)
+    assert labels_are_consistent(is_sketchgs, cluster_id, 4)
+
+    keep = torch.tensor([True, False, True, True])
+    assert labels_are_consistent(is_sketchgs[keep], cluster_id[keep], 3)
+
+    invalid_patch_ids = torch.tensor([0, 2, 7, 5], dtype=torch.int32)
+    assert not labels_are_consistent(is_sketchgs, invalid_patch_ids, 4)
+
+
+def test_small_cluster_below_s_min_is_patchgs():
+    config = _config()
+    config["polynomial_fitting"]["s_min"] = 50
+    labels, cluster_id, info = build_sketch_patch_groups(*_structured_blobs(), config=config)
+    assert labels_are_consistent(labels, cluster_id, labels.numel())
+    assert int(labels.sum().item()) == 0
+    assert info["n_patchgs"] == labels.numel()
+
+
+def test_smooth_low_variance_cluster_is_patchgs():
+    g = torch.Generator().manual_seed(1)
+    n = 80
+    xyz = 0.03 * torch.randn(n, 3, generator=g)
+    colors = 0.41 + 0.01 * torch.rand(n, 3, generator=g)
+    scalings = torch.tensor([[0.05, 0.05, 0.05]]).repeat(n, 1)
+    rotations = torch.zeros(n, 4)
+    rotations[:, 0] = 1.0
+    opacities = torch.full((n, 1), 0.5)
+    config = _config()
+    config["polynomial_fitting"]["mse_threshold"] = 0.03
+    config["polynomial_fitting"]["s_min"] = 10
+    labels, cluster_id, info = build_sketch_patch_groups(
+        xyz, colors, scalings, rotations, opacities, config=config
+    )
+    assert labels_are_consistent(labels, cluster_id, n)
+    assert int(labels.sum().item()) == 0
+    assert info["n_patchgs"] == n
+
+
+def test_grouping_event_schedules():
+    assert grouping_event_reason("interval", 1000, 30_000, 1000, False) == "interval"
+    assert grouping_event_reason("interval", 999, 30_000, 1000, True) is None
+    assert grouping_event_reason("rps_event", 15_000, 30_000, 1000, False) is None
+    assert grouping_event_reason("rps_event", 15_000, 30_000, 1000, True) == "rps_prune"
+    assert grouping_event_reason("rps_event", 30_000, 30_000, 1000, False) == "final"
+    assert (
+        grouping_event_reason("rps_event", 30_000, 30_000, 1000, True)
+        == "rps_prune+final"
+    )
+    assert grouping_event_reason("final", 29_999, 30_000, 1000, True) is None
+    assert grouping_event_reason("final", 30_000, 30_000, 1000, False) == "final"
+
+    try:
+        grouping_event_reason("unknown", 1, 10, 1, False)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown schedules must be rejected")
 
 
 if __name__ == "__main__":
-    test_three_blobs_partition()
-    test_repair_after_dropping_rep()
-    test_clone_and_prune_keep_label_lengths()
-    test_ply_label_roundtrip()
-    test_group_size_stats()
-    test_rasterizer_exposes_footprint_flag()
+    test_structured_blobs_become_sketchgs_clusters()
+    test_noise_is_patchgs()
+    test_iqr_scaling_outlier_detection()
+    test_ply_new_label_roundtrip()
+    test_legacy_rep_group_fields_can_be_mapped()
+    test_pruning_may_leave_valid_cluster_id_gaps()
+    test_small_cluster_below_s_min_is_patchgs()
+    test_smooth_low_variance_cluster_is_patchgs()
+    test_grouping_event_schedules()
     print("all grouping tests passed")

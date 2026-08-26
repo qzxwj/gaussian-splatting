@@ -15,11 +15,12 @@ from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianR
 from scene.gaussian_model import GaussianModel
 from utils.sh_utils import eval_sh
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, separate_sh = False, override_color = None, use_trained_exp=False):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, separate_sh = False, override_color = None, use_trained_exp=False, get_flag=False, metric_map=None):
     """
     Render the scene. 
     
     Background tensor (bg_color) must be on GPU!
+    get_flag / metric_map enable FastGS-style footprint counts on high-error pixels.
     """
  
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
@@ -33,7 +34,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
 
-    raster_settings = GaussianRasterizationSettings(
+    settings_kwargs = dict(
         image_height=int(viewpoint_camera.image_height),
         image_width=int(viewpoint_camera.image_width),
         tanfovx=tanfovx,
@@ -46,8 +47,28 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         campos=viewpoint_camera.camera_center,
         prefiltered=False,
         debug=pipe.debug,
-        antialiasing=pipe.antialiasing
+        antialiasing=pipe.antialiasing,
     )
+    fields = getattr(GaussianRasterizationSettings, "_fields", ())
+    if "get_flag" in fields:
+        h = int(viewpoint_camera.image_height)
+        w = int(viewpoint_camera.image_width)
+        if metric_map is None:
+            metric_tensor = torch.zeros(h * w, dtype=torch.int32, device="cuda")
+        else:
+            metric_tensor = metric_map.reshape(-1).to(dtype=torch.int32, device="cuda").contiguous()
+            if int(metric_tensor.numel()) != h * w:
+                raise ValueError(
+                    f"metric_map has {int(metric_tensor.numel())} entries, expected {h * w}")
+        settings_kwargs["get_flag"] = bool(get_flag)
+        settings_kwargs["metric_map"] = metric_tensor
+    elif get_flag:
+        raise RuntimeError(
+            "Installed rasterizer has no get_flag / footprint counting. "
+            "Rebuild change-splatting/submodules/diff-gaussian-rasterization."
+        )
+
+    raster_settings = GaussianRasterizationSettings(**settings_kwargs)
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
@@ -88,7 +109,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
     # Rasterize visible Gaussians to image, obtain their radii (on screen). 
     if separate_sh:
-        rendered_image, radii, depth_image = rasterizer(
+        raw = rasterizer(
             means3D = means3D,
             means2D = means2D,
             dc = dc,
@@ -99,7 +120,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             rotations = rotations,
             cov3D_precomp = cov3D_precomp)
     else:
-        rendered_image, radii, depth_image = rasterizer(
+        raw = rasterizer(
             means3D = means3D,
             means2D = means2D,
             shs = shs,
@@ -108,6 +129,11 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             scales = scales,
             rotations = rotations,
             cov3D_precomp = cov3D_precomp)
+    accum_metric_counts = None
+    if isinstance(raw, (tuple, list)) and len(raw) >= 4:
+        rendered_image, radii, depth_image, accum_metric_counts = raw[0], raw[1], raw[2], raw[3]
+    else:
+        rendered_image, radii, depth_image = raw
         
     # Apply exposure to rendered image (training only)
     if use_trained_exp:
@@ -122,7 +148,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         "viewspace_points": screenspace_points,
         "visibility_filter" : (radii > 0).nonzero(),
         "radii": radii,
-        "depth" : depth_image
+        "depth" : depth_image,
+        "accum_metric_counts": accum_metric_counts,
         }
     
     return out

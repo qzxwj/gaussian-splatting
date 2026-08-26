@@ -1,0 +1,32 @@
+# Multi-criteria DBSCAN + Polynomial Regression Grouping Configuration
+# Thresholds follow Table 1-oriented locked.yaml, not locked_v2 encoding caps.
+
+dbscan:
+  eps_s_mode: knn_median   # knn_median or fixed
+  eps_spatial: 0.0         # used only when eps_s_mode is fixed
+  eps_s_knn: 4
+  eps_s_multiplier: 4.0    # eps_s = multiplier * median kNN distance
+  eps_direction: 0.2       # 1 - (dot + 1) / 2 after sign canonicalization
+  eps_color: 0.15          # RGB Euclidean distance
+  min_samples: 8
+
+polynomial_fitting:
+  max_degree: 10
+  mse_threshold: 0.03      # combined MSE in per-cluster [0, 1] attribute domain
+  s_min: 100               # SketchGS clusters smaller than this become PatchGS
+  weight_scaling: 0.25
+  weight_rotation: 0.25
+  weight_opacity: 0.25
+  weight_color: 0.25
+
+adaptive_splitting:
+  iqr_multiplier: 1.5
+  max_recursion_depth: 5
+  beta_residual: 0.5
+  min_k: 2
+  max_k: 4
+
+general:
+  reorganization_interval: 1000
+  compute_cluster_stats: true
+  visualize_clusters: false
