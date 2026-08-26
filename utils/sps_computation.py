@@ -1,5 +1,7 @@
 """Spatio-spectral per-Gaussian importance scores."""
 
+from dataclasses import dataclass
+
 import torch
 
 
@@ -39,14 +41,41 @@ def sample_cameras(cameras, n_views):
     return [cameras[index] for index in indices]
 
 
+@dataclass(frozen=True)
+class SPSConfig:
+    gradient_views: int = 2
+    lambda_spatial: float = 0.5
+    lambda_frequency: float = 0.5
+    gamma_frequency: float = 2.0
+
+    @classmethod
+    def from_args(cls, args):
+        return cls(
+            gradient_views=int(args.three_axis_sps_views),
+            lambda_spatial=float(args.sps_lambda_spatial),
+            lambda_frequency=float(args.sps_lambda_frequency),
+            gamma_frequency=float(args.sps_gamma_frequency),
+        )
+
+    def validate(self):
+        if self.gradient_views <= 0:
+            raise ValueError("three_axis_sps_views must be positive")
+        if self.lambda_spatial < 0 or self.lambda_frequency < 0:
+            raise ValueError("SPS weights must be non-negative")
+        if self.lambda_spatial + self.lambda_frequency <= 0:
+            raise ValueError("at least one SPS weight must be positive")
+        if self.gamma_frequency <= 0:
+            raise ValueError("sps_gamma_frequency must be positive")
+
+
 class SPSComputer:
-    def __init__(self, config):
-        sps = config["sps"]
-        weight_sum = float(sps["lambda_spatial"]) + float(sps["lambda_frequency"])
-        self.lambda_spatial = float(sps["lambda_spatial"]) / weight_sum
-        self.lambda_frequency = float(sps["lambda_frequency"]) / weight_sum
-        self.gamma_frequency = float(sps["gamma_frequency"])
-        self.gradient_views = int(sps["gradient_views"])
+    def __init__(self, config: SPSConfig):
+        config.validate()
+        weight_sum = config.lambda_spatial + config.lambda_frequency
+        self.lambda_spatial = config.lambda_spatial / weight_sum
+        self.lambda_frequency = config.lambda_frequency / weight_sum
+        self.gamma_frequency = config.gamma_frequency
+        self.gradient_views = config.gradient_views
 
     @staticmethod
     def _parameters(gaussians):

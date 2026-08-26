@@ -201,23 +201,53 @@ def overlay(ax, text):
     )
 
 
+def _show_aligned(ax, img, **kwargs):
+    """Same pixel grid, aspect, and limits on every panel so columns/rows register."""
+    h, w = img.shape[:2]
+    handle = ax.imshow(
+        img,
+        origin="upper",
+        extent=(0, w, h, 0),
+        interpolation="nearest",
+        **kwargs,
+    )
+    ax.set_xlim(0, w)
+    ax.set_ylim(h, 0)
+    ax.set_aspect("equal")
+    ax.set_anchor("N")
+    ax.set_axis_off()
+    return handle
+
+
 def draw_figure(gt, image_name, methods, vmax, out_stem):
     apply_style()
     n = len(methods)
-    fig, axes = plt.subplots(3, n, figsize=(5.4 * n, 9.2), constrained_layout=True)
-    if n == 1:
-        axes = np.asarray(axes).reshape(3, 1)
+    h, w = gt.shape[:2]
+    col_w = 4.8
+    fig_w = col_w * n + 0.72
+    fig_h = col_w * (h / float(w)) * 3 + 0.55
+    fig = plt.figure(figsize=(fig_w, fig_h))
+    gs = fig.add_gridspec(
+        3,
+        n + 1,
+        width_ratios=[1] * n + [0.045],
+        height_ratios=[1, 1, 1],
+        wspace=0.04,
+        hspace=0.08,
+        left=0.02,
+        right=0.96,
+        top=0.94,
+        bottom=0.03,
+    )
 
     im = None
-    error_axes = []
     for j, (title, res) in enumerate(methods):
-        ax_g = axes[0, j]
-        ax_e = axes[1, j]
-        ax_c = axes[2, j]
-        error_axes.append(ax_e)
-        ax_g.imshow(gt, origin="upper")
-        im = ax_e.imshow(res["error"], cmap="magma", vmin=0.0, vmax=vmax, origin="upper")
-        ax_c.imshow(res["centers"], cmap="gray", vmin=0.0, vmax=1.0, origin="upper")
+        ax_g = fig.add_subplot(gs[0, j])
+        ax_e = fig.add_subplot(gs[1, j])
+        ax_c = fig.add_subplot(gs[2, j])
+        _show_aligned(ax_g, gt)
+        im = _show_aligned(ax_e, res["error"], cmap="magma", vmin=0.0, vmax=vmax)
+        _show_aligned(ax_c, res["centers"], cmap="gray", vmin=0.0, vmax=1.0)
         ax_g.set_title(title, fontweight="bold", pad=8, fontsize=11 if n >= 3 else 12)
         overlay(ax_g, image_name)
         overlay(ax_e, "PSNR  {:.2f} dB".format(res["psnr"]))
@@ -225,17 +255,16 @@ def draw_figure(gt, image_name, methods, vmax, out_stem):
             ax_c,
             "# Gaussians  {:,}\nvisible  {:,}".format(res["n_total"], res["n_visible"]),
         )
-        for ax in (ax_g, ax_e, ax_c):
-            ax.set_axis_off()
 
-    cbar = fig.colorbar(im, ax=error_axes, fraction=0.025, pad=0.02)
+    cax = fig.add_subplot(gs[1, n])
+    cbar = fig.colorbar(im, cax=cax)
     cbar.set_label("L1 error")
 
     os.makedirs(os.path.dirname(out_stem), exist_ok=True)
     png = out_stem + ".png"
     pdf = out_stem + ".pdf"
-    fig.savefig(png, dpi=300, bbox_inches="tight", pad_inches=0.04)
-    fig.savefig(pdf, bbox_inches="tight", pad_inches=0.04)
+    fig.savefig(png, dpi=300, pad_inches=0.04)
+    fig.savefig(pdf, pad_inches=0.04)
     plt.close(fig)
     return png, pdf
 

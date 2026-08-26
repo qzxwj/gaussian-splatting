@@ -9,6 +9,7 @@ At each densification event:
   -> min-max normalize, metric_map = I(M > tau)
   -> rasterize with get_flag / metric_map to count high-error footprint hits
   -> s_d = mean over K views (float sum/K, not floor)
+
 """
 
 import torch
@@ -41,11 +42,7 @@ def compute_vcd_score(
     separate_sh=False,
     use_trained_exp=False,
 ):
-    """
-    Per-Gaussian VCD score s_d, length equal to the current number of Gaussians.
-
-    Does not clone, split, or prune. Call this before densify_and_prune.
-    """
+    """Compute per-Gaussian VCD recall scores without changing the model."""
     sampled_views, k_used = sample_training_views(cameras, K)
     n_gaussians = int(gaussians.get_xyz.shape[0])
     total_counts = torch.zeros(n_gaussians, device="cuda", dtype=torch.float32)

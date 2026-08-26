@@ -93,8 +93,7 @@ class OptimizationParams(ParamGroup):
         self.densify_from_iter = 500
         self.densify_until_iter = 15_000
         self.densify_grad_threshold = 0.0002
-        # VCD hybrid densification (disabled unless --vcd_densify)
-        self.vcd_densify = False
+        # Three-axis densification: VCD recall + DBSCAN structure + SPS budget.
         self.vcd_k = 10
         self.vcd_tau = 0.1
         self.vcd_tau_d = 5.0
@@ -102,10 +101,7 @@ class OptimizationParams(ParamGroup):
         self.depth_l1_weight_final = 0.01
         self.random_background = False
         self.optimizer_type = "default"
-        # DBSCAN + polynomial SketchGS/PatchGS grouping
-        self.group_enabled = True
-        self.group_schedule = "interval"
-        self.group_interval = 1000
+        # Full-cloud DBSCAN geometry grouping.
         self.grouping_config = ""
         self.eps_s_mode = "knn_median"
         self.eps_spatial = 0.0
@@ -114,26 +110,22 @@ class OptimizationParams(ParamGroup):
         self.eps_direction = 0.2
         self.eps_color = 0.15
         self.min_samples = 8
-        self.max_degree = 10
-        self.mse_threshold = 0.03
-        self.s_min = 100
-        self.iqr_multiplier = 1.5
-        self.max_recursion_depth = 5
-        self.beta_residual = 0.5
         self.compute_cluster_stats = True
-        # Reconstruction-aware pruning (disabled unless explicitly requested)
-        self.rps_enabled = False
-        self.pruning_config = ""
-        self.rps_target_ratio = 0.1
-        self.rps_beta = 0.95
-        self.rps_check_interval = 1000
-        self.rps_max_refine_steps = 2000
-        self.rps_final_refine_steps = 1000
-        self.rps_monitor_views = 0
+        # SPS contribution score used by the three-axis policy.
         self.sps_gradient_views = 8
         self.sps_lambda_spatial = 0.5
         self.sps_lambda_frequency = 0.5
         self.sps_gamma_frequency = 2.0
+        self.three_axis_densify = False
+        self.geometry_group_interval = 3000
+        self.three_axis_start_iter = 3000
+        self.three_axis_interval = 1000
+        self.three_axis_sps_views = 2
+        self.three_axis_low_sps_quantile = 0.30
+        self.three_axis_low_sps_fraction = 0.70
+        self.three_axis_budget_ratio = 0.25
+        self.three_axis_budget_min = 1
+        self.three_axis_budget_max = 4
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
