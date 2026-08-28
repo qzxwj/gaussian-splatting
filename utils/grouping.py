@@ -29,9 +29,16 @@ def _default_config() -> Dict[str, Any]:
             "eps_s_multiplier": 4.0,
             "eps_direction": 0.2,
             "eps_color": 0.15,
+            "eps_log_scale": 0.45,
+            "eps_anisotropy": 0.35,
             "min_samples": 8,
         },
-        "general": {"compute_cluster_stats": True},
+        "general": {
+            "compute_cluster_stats": True,
+            "structure_group_min_size": 8,
+            "structure_group_max_size": 256,
+            "visibility_jaccard": 0.20,
+        },
     }
 
 
@@ -75,12 +82,18 @@ def config_from_args(args: Any) -> Dict[str, Any]:
         "eps_s_multiplier",
         "eps_direction",
         "eps_color",
+        "eps_log_scale",
+        "eps_anisotropy",
         "min_samples",
     ):
         dbscan[name] = getattr(args, name, dbscan[name])
     config["general"]["compute_cluster_stats"] = getattr(
         args, "compute_cluster_stats", config["general"]["compute_cluster_stats"]
     )
+    for name in (
+        "structure_group_min_size", "structure_group_max_size", "visibility_jaccard"
+    ):
+        config["general"][name] = getattr(args, name, config["general"][name])
     return config
 
 
@@ -90,6 +103,7 @@ def build_geometry_groups(
     scalings: torch.Tensor,
     rotations: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
+    visibility_signatures: Optional[torch.Tensor] = None,
 ) -> GeometryGroupingResult:
     """Run DBSCAN once and map every noise point to its own singleton group."""
     if xyz.ndim != 2 or xyz.shape[1] != 3:
@@ -141,21 +155,25 @@ def build_geometry_groups(
         eps_spatial=eps_spatial,
         eps_direction=float(dbscan["eps_direction"]),
         eps_color=float(dbscan["eps_color"]),
+        log_scales=torch.log(scalings.clamp_min(1e-12)),
+        eps_log_scale=float(dbscan.get("eps_log_scale", 0.45)),
+        eps_anisotropy=float(dbscan.get("eps_anisotropy", 0.35)),
         min_samples=int(dbscan["min_samples"]),
     )
     raw_cluster_id = raw_cluster_id.to(device=device, dtype=torch.int32)
     is_core = is_core.to(device=device, dtype=torch.bool)
     geometry_is_cluster = raw_cluster_id >= 0
-    geometry_group_id = torch.empty(n_points, dtype=torch.int32, device=device)
-
-    valid_ids, membership = torch.unique(
-        raw_cluster_id[geometry_is_cluster], sorted=True, return_inverse=True
-    )
-    geometry_group_id[geometry_is_cluster] = membership.to(torch.int32)
+    valid_ids = torch.unique(raw_cluster_id[geometry_is_cluster], sorted=True)
     noise_indices = torch.nonzero(~geometry_is_cluster, as_tuple=True)[0]
-    geometry_group_id[noise_indices] = (
-        torch.arange(noise_indices.numel(), dtype=torch.int32, device=device)
-        + int(valid_ids.numel())
+    from utils.structure_groups import bounded_visibility_partition
+    general = config.get("general", {})
+    geometry_group_id, geometry_is_cluster, bounded_stats = bounded_visibility_partition(
+        raw_cluster_id,
+        xyz,
+        visibility_signatures=visibility_signatures,
+        min_size=int(general.get("structure_group_min_size", 8)),
+        max_size=int(general.get("structure_group_max_size", 256)),
+        min_jaccard=float(general.get("visibility_jaccard", 0.20)),
     )
 
     return GeometryGroupingResult(
@@ -166,13 +184,16 @@ def build_geometry_groups(
         {
             "n_total_points": n_points,
             "n_dbscan_clusters": int(valid_ids.numel()),
-            "n_geometry_groups": int(valid_ids.numel() + noise_indices.numel()),
+            "n_geometry_groups": int(torch.unique(geometry_group_id).numel()),
             "n_noise": int(noise_indices.numel()),
             "n_core": int(is_core.sum().item()),
             "eps_spatial": float(eps_spatial),
             "eps_s_mode": str(dbscan.get("eps_s_mode", "knn_median")),
             "eps_direction": float(dbscan["eps_direction"]),
             "eps_color": float(dbscan["eps_color"]),
+            "eps_log_scale": float(dbscan.get("eps_log_scale", 0.45)),
+            "eps_anisotropy": float(dbscan.get("eps_anisotropy", 0.35)),
             "min_samples": int(dbscan["min_samples"]),
+            **bounded_stats,
         },
     )

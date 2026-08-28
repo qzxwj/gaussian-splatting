@@ -7,7 +7,12 @@ dbscan:
   eps_s_multiplier: 4.0
   eps_direction: 0.2
   eps_color: 0.15
+  eps_log_scale: 0.45
+  eps_anisotropy: 0.35
   min_samples: 8
 
 general:
   compute_cluster_stats: true
+  structure_group_min_size: 8
+  structure_group_max_size: 256
+  visibility_jaccard: 0.20

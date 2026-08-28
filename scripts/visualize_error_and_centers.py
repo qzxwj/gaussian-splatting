@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""3x2 paper figure: GT, per-pixel L1 error, and Gaussian centers.
+"""Paper figure: GT, per-pixel L1 error, and Gaussian centers.
 
-Left column: vanilla 3DGS. Right column: change-splatting.
-Top row is the shared ground-truth image for visual comparison.
+One column per method. Top row is the shared ground-truth image.
 Loads a single COLMAP camera via loadCam; does not construct Scene.
+Non-ply methods can be passed with --precomputed dir:label.
 """
 from __future__ import annotations
 
@@ -144,6 +144,60 @@ def rasterize_centers(xyz, cam):
     return canvas, int(ui.numel())
 
 
+def _split_spec(spec, default_label):
+    if ":" in spec:
+        path, label = spec.rsplit(":", 1)
+        return path, label
+    return spec, default_label
+
+
+def load_precomputed_render(dump_dir):
+    npy = os.path.join(dump_dir, "render.npy")
+    png = os.path.join(dump_dir, "render.png")
+    if os.path.isfile(npy):
+        rendered = np.load(npy)
+    elif os.path.isfile(png):
+        from PIL import Image
+
+        rendered = np.asarray(Image.open(png).convert("RGB"), dtype=np.float32) / 255.0
+    else:
+        raise FileNotFoundError("No render.npy or render.png under {}".format(dump_dir))
+    return np.clip(rendered.astype(np.float32), 0.0, 1.0)
+
+
+def evaluate_precomputed(name, dump_dir, cam, gt):
+    print("[eval] {} <- {}".format(name, dump_dir))
+    rendered = load_precomputed_render(dump_dir)
+    xyz_path = os.path.join(dump_dir, "xyz.npy")
+    if not os.path.isfile(xyz_path):
+        raise FileNotFoundError("Missing xyz.npy under {}".format(dump_dir))
+    xyz = np.load(xyz_path)
+    if rendered.shape[:2] != gt.shape[:2]:
+        raise ValueError(
+            "Precomputed render {} and GT {} spatial size mismatch".format(
+                rendered.shape, gt.shape
+            )
+        )
+    err = l1_error(rendered, gt)
+    psnr = psnr_np(rendered, gt)
+    n_total = int(xyz.shape[0])
+    centers, n_vis = rasterize_centers(xyz, cam)
+    print(
+        "[eval] {}  N={:,}  visible={:,}  PSNR={:.2f} dB".format(
+            name, n_total, n_vis, psnr
+        )
+    )
+    return {
+        "name": name,
+        "rendered": rendered,
+        "error": err,
+        "centers": centers,
+        "psnr": psnr,
+        "n_total": n_total,
+        "n_visible": n_vis,
+    }
+
+
 def evaluate_model(name, ply_path, cam, pipe, bg, gt):
     print("[eval] {} <- {}".format(name, ply_path))
     gaussians = GaussianModel(3)
@@ -262,11 +316,9 @@ def draw_figure(gt, image_name, methods, vmax, out_stem):
 
     os.makedirs(os.path.dirname(out_stem), exist_ok=True)
     png = out_stem + ".png"
-    pdf = out_stem + ".pdf"
     fig.savefig(png, dpi=300, pad_inches=0.04)
-    fig.savefig(pdf, pad_inches=0.04)
     plt.close(fig)
-    return png, pdf
+    return png
 
 
 def parse_args():
@@ -281,6 +333,12 @@ def parse_args():
         action="append",
         default=[],
         help="Extra model as path or path:label. Repeatable.",
+    )
+    p.add_argument(
+        "--precomputed",
+        action="append",
+        default=[],
+        help="Non-ply method dump as dir or dir:label. Expects render.npy and xyz.npy.",
     )
     p.add_argument(
         "--source_path",
@@ -311,13 +369,18 @@ def main():
 
     extra = []
     for i, spec in enumerate(args.ours_model):
-        if ":" in spec:
-            path, label = spec.rsplit(":", 1)
-        else:
-            path, label = spec, "+grouping+RPS" if i == 0 else "ours{}".format(i + 1)
+        path, label = _split_spec(spec, "+grouping+RPS" if i == 0 else "ours{}".format(i + 1))
         ply, it = find_ply(path, args.iteration)
         print("[ckpt] {} iter {}  {}".format(label, it, ply))
         extra.append((label, ply))
+
+    precomputed = []
+    for i, spec in enumerate(args.precomputed):
+        path, label = _split_spec(spec, "precomputed{}".format(i + 1))
+        if not os.path.isdir(path):
+            raise FileNotFoundError("precomputed dir missing: {}".format(path))
+        print("[ckpt] {} precomputed {}".format(label, path))
+        precomputed.append((label, path))
 
     cam = load_one_camera(
         args.source_path, args.images, args.camera_idx, args.image_name, args.resolution
@@ -335,14 +398,15 @@ def main():
     methods = [("baseline", evaluate_model("baseline", baseline_ply, cam, pipe, bg, gt))]
     for label, ply in extra:
         methods.append((label, evaluate_model(label, ply, cam, pipe, bg, gt)))
+    for label, dump_dir in precomputed:
+        methods.append((label, evaluate_precomputed(label, dump_dir, cam, gt)))
 
     vmax = max(float(np.percentile(res["error"], 99)) for _, res in methods)
     vmax = max(vmax, 1e-6)
     print("[plot] error vmax (99th pct) = {:.4f}".format(vmax))
 
-    png, pdf = draw_figure(gt, cam.image_name, methods, vmax, args.out)
+    png = draw_figure(gt, cam.image_name, methods, vmax, args.out)
     print("saved", png)
-    print("saved", pdf)
 
 
 if __name__ == "__main__":
