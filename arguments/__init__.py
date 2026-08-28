@@ -96,7 +96,7 @@ class OptimizationParams(ParamGroup):
         # Three-axis densification: VCD recall + DBSCAN structure + SPS budget.
         self.vcd_k = 10
         self.vcd_tau = 0.1
-        self.vcd_tau_d = 0.1
+        self.vcd_tau_d = 5.0
         self.depth_l1_weight_init = 1.0
         self.depth_l1_weight_final = 0.01
         self.random_background = False
@@ -109,14 +109,8 @@ class OptimizationParams(ParamGroup):
         self.eps_s_multiplier = 4.0
         self.eps_direction = 0.2
         self.eps_color = 0.15
-        self.eps_log_scale = 0.45
-        self.eps_anisotropy = 0.35
         self.min_samples = 8
         self.compute_cluster_stats = True
-        self.structure_group_min_size = 8
-        self.structure_group_max_size = 256
-        self.visibility_jaccard = 0.20
-        self.visibility_group_views = 8
         # SPS contribution score used by the three-axis policy.
         self.sps_gradient_views = 8
         self.sps_lambda_spatial = 0.5
@@ -132,22 +126,6 @@ class OptimizationParams(ParamGroup):
         self.three_axis_budget_ratio = 0.25
         self.three_axis_budget_min = 1
         self.three_axis_budget_max = 4
-        # Four-state structure optimization: local error x replaceable redundancy.
-        self.four_state_structure = False
-        self.state_ema_decay = 0.70
-        self.state_error_quantile = 0.70
-        self.state_redundancy_ratio = 0.30
-        self.state_stability_events = 2
-        self.redundancy_log_scale_threshold = 0.25
-        self.redundancy_color_threshold = 0.10
-        self.redundancy_rotation_threshold = 0.10
-        self.redundancy_spatial_scale = 1.0
-        self.counterfactual_views = 4
-        self.counterfactual_mean_tolerance = 0.001
-        self.counterfactual_view_tolerance = 0.005
-        self.counterfactual_max_candidates = 256
-        self.four_state_recycle_per_group = 1
-        self.four_state_prune_ratio = 0.001
         # Representative--Residual quantization-aware rate--distortion training.
         self.rr_qat = False
         self.rr_codec = "rrgs3"

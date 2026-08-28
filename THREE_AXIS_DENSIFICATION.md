@@ -34,25 +34,11 @@ GPU_ID=6 DATA_DIR=/home/lsh/Data/xwj/data/tandt/train \
 The launcher enables `--three_axis_densify`; omitting that flag runs the
 standard baseline densification path.
 
-Set `FOUR_STATE=1` to additionally enable the structure-aware policy:
-
-```bash
-FOUR_STATE=1 GPU_ID=6 DATA_DIR=/path/to/scene \
-  bash scripts/run_three_axis_scene.sh
-```
-
-This classifies visibility-refined geometry groups by two independent axes:
-footprint-normalized reconstruction error and counterfactually verified
-replaceability. Under-represented groups may grow, misallocated groups recycle
-verified redundant members without increasing their point count, reasonable
-groups remain unchanged, and low-error redundant groups are conservatively
-pruned. DBSCAN groups are bounded to prevent density-connected giant groups.
-
 Set `RR_QAT=1` to freeze a bounded Representative--Residual layout when
 densification ends and train the remaining iterations through the codec proxy:
 
 ```bash
-FOUR_STATE=1 RR_QAT=1 GPU_ID=6 DATA_DIR=/path/to/scene \
+RR_QAT=1 GPU_ID=6 DATA_DIR=/path/to/scene \
   bash scripts/run_three_axis_scene.sh
 ```
 
@@ -66,8 +52,8 @@ full strength over 2,000 steps; destructive Gaussian, SH, and group masks stay
 frozen until 22,001. Entropy-constrained assignment starts at 20,001. Indices
 refresh every ten iterations and dead
 codewords are reactivated every 1,000 iterations before the entropy-constrained
-phase. Four-state labels are propagated through clone/split/prune and weight the
-mask loss as underrepresented=0, misallocated=1, reasonable=0.5, redundant=2.
+phase. `compression_state_id` defaults to 2 (reasonable) and is kept in sync
+through clone/split/prune; RRGS3 uses it to weight the mask loss.
 From iteration 18,000 through 27,000, RRGS3 refreshes leaf representatives and
 supergroup roots every 3,000 steps using the current ECVQ rate--distortion
 cost. A four-view counterfactual guard rolls back a topology event if proxy

@@ -320,14 +320,13 @@ class GaussianModel:
             self.get_rotation.detach(),
         )
 
-    def regroup_geometry(self, config=None, visibility_signatures=None):
+    def regroup_geometry(self, config=None):
         """Refresh the full-cloud DBSCAN geometry assignment."""
         from utils.grouping import build_geometry_groups
         with torch.no_grad():
             inputs = self._grouping_inputs()
             geometry = build_geometry_groups(
                 inputs[0], inputs[1], inputs[2], inputs[3], config=config,
-                visibility_signatures=visibility_signatures,
             )
             self.geometry_group_id = geometry.geometry_group_id
             self.geometry_is_cluster = geometry.geometry_is_cluster
@@ -917,117 +916,6 @@ class GaussianModel:
         self.rr_group_id = self.rr_group_id[valid_points_mask]
         self.rr_is_representative = self.rr_is_representative[valid_points_mask]
         self.compression_state_id = self.compression_state_id[valid_points_mask]
-        self._validate_geometry_groups()
-
-    def recycle_points(self, donor_indices, recipient_indices):
-        """Budget-neutral split-style replacement of redundant members.
-
-        Tensor shapes stay unchanged. Donors receive a deterministic child of
-        the corresponding high-error recipient and their Adam moments are reset.
-        """
-        donor_indices = donor_indices.reshape(-1).long()
-        recipient_indices = recipient_indices.reshape(-1).long()
-        if donor_indices.numel() != recipient_indices.numel():
-            raise ValueError("donor and recipient counts differ")
-        if int(donor_indices.numel()) == 0:
-            return 0
-        if bool((donor_indices == recipient_indices).any()):
-            raise ValueError("a Gaussian cannot recycle into itself")
-        with torch.no_grad():
-            self.rr_layout_active = False
-            rotations = build_rotation(self._rotation[recipient_indices])
-            local_offset = torch.zeros(
-                (recipient_indices.numel(), 3), device=self._xyz.device,
-                dtype=self._xyz.dtype,
-            )
-            local_offset[:, 0] = 0.5 * self.get_scaling[recipient_indices, 0]
-            offset = torch.bmm(rotations, local_offset.unsqueeze(-1)).squeeze(-1)
-            self._xyz.data[donor_indices] = self._xyz.data[recipient_indices] + offset
-            self._features_dc.data[donor_indices] = self._features_dc.data[recipient_indices]
-            self._features_rest.data[donor_indices] = self._features_rest.data[recipient_indices]
-            self._opacity.data[donor_indices] = self._opacity.data[recipient_indices]
-            self._scaling.data[donor_indices] = self.scaling_inverse_activation(
-                self.get_scaling[recipient_indices] / 1.6
-            )
-            self._rotation.data[donor_indices] = self._rotation.data[recipient_indices]
-            self.geometry_group_id[donor_indices] = self.geometry_group_id[recipient_indices]
-            self.geometry_is_cluster[donor_indices] = self.geometry_is_cluster[recipient_indices]
-            self.rr_group_id[donor_indices] = self.rr_group_id[recipient_indices]
-            self.rr_is_representative[donor_indices] = False
-            self.compression_state_id[donor_indices] = self.compression_state_id[recipient_indices]
-            self.xyz_gradient_accum[donor_indices] = 0
-            self.denom[donor_indices] = 0
-            self.max_radii2D[donor_indices] = 0
-            if self.optimizer is not None:
-                for param_group in self.optimizer.param_groups:
-                    parameter = param_group["params"][0]
-                    state = self.optimizer.state.get(parameter)
-                    if state is None:
-                        continue
-                    for state_name in ("exp_avg", "exp_avg_sq"):
-                        value = state.get(state_name)
-                        if value is not None and value.shape[0] == self.get_xyz.shape[0]:
-                            value[donor_indices] = 0
-        self._validate_geometry_groups()
-        return int(donor_indices.numel())
-
-    def snapshot_points(self, indices):
-        indices = indices.reshape(-1).long()
-        snapshot = {
-            "indices": indices.clone(),
-            "xyz": self._xyz.data[indices].clone(),
-            "f_dc": self._features_dc.data[indices].clone(),
-            "f_rest": self._features_rest.data[indices].clone(),
-            "opacity": self._opacity.data[indices].clone(),
-            "scaling": self._scaling.data[indices].clone(),
-            "rotation": self._rotation.data[indices].clone(),
-            "group_id": self.geometry_group_id[indices].clone(),
-            "is_cluster": self.geometry_is_cluster[indices].clone(),
-            "rr_group_id": self.rr_group_id[indices].clone(),
-            "rr_is_representative": self.rr_is_representative[indices].clone(),
-            "compression_state_id": self.compression_state_id[indices].clone(),
-            "grad": self.xyz_gradient_accum[indices].clone(),
-            "denom": self.denom[indices].clone(),
-            "radii": self.max_radii2D[indices].clone(),
-            "optimizer": [],
-        }
-        if self.optimizer is not None:
-            for param_group in self.optimizer.param_groups:
-                parameter = param_group["params"][0]
-                state = self.optimizer.state.get(parameter)
-                copied = {}
-                if state is not None:
-                    for name in ("exp_avg", "exp_avg_sq"):
-                        value = state.get(name)
-                        if value is not None and value.shape[0] == self.get_xyz.shape[0]:
-                            copied[name] = value[indices].clone()
-                snapshot["optimizer"].append((parameter, copied))
-        return snapshot
-
-    def restore_points(self, snapshot):
-        indices = snapshot["indices"]
-        with torch.no_grad():
-            self._xyz.data[indices] = snapshot["xyz"]
-            self._features_dc.data[indices] = snapshot["f_dc"]
-            self._features_rest.data[indices] = snapshot["f_rest"]
-            self._opacity.data[indices] = snapshot["opacity"]
-            self._scaling.data[indices] = snapshot["scaling"]
-            self._rotation.data[indices] = snapshot["rotation"]
-            self.geometry_group_id[indices] = snapshot["group_id"]
-            self.geometry_is_cluster[indices] = snapshot["is_cluster"]
-            self.rr_group_id[indices] = snapshot["rr_group_id"]
-            self.rr_is_representative[indices] = snapshot["rr_is_representative"]
-            self.compression_state_id[indices] = snapshot["compression_state_id"]
-            self.xyz_gradient_accum[indices] = snapshot["grad"]
-            self.denom[indices] = snapshot["denom"]
-            self.max_radii2D[indices] = snapshot["radii"]
-            if self.optimizer is not None:
-                for parameter, copied in snapshot["optimizer"]:
-                    state = self.optimizer.state.get(parameter)
-                    if state is None:
-                        continue
-                    for name, value in copied.items():
-                        state[name][indices] = value
         self._validate_geometry_groups()
 
     def cat_tensors_to_optimizer(self, tensors_dict):

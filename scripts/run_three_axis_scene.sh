@@ -37,9 +37,6 @@ if [[ -n "${START_CHECKPOINT:-}" ]]; then
     EXTRA_ARGS+=(--start_checkpoint "${START_CHECKPOINT}")
     echo "START_CHECKPOINT=${START_CHECKPOINT}"
 fi
-if [[ "${FOUR_STATE:-0}" == "1" ]]; then
-    EXTRA_ARGS+=(--four_state_structure)
-fi
 if [[ "${RR_QAT:-0}" == "1" ]]; then
     EXTRA_ARGS+=(
         --rr_qat

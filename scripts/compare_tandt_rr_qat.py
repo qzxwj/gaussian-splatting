@@ -210,7 +210,7 @@ def write_csv(path, ours_train, ours_truck, ours_avg, per_scene, averages):
         for scope, ours, table in scopes:
             writer.writerow({
                 "scope": scope,
-                "method": "Ours (FOUR_STATE+RR_QAT quality)",
+                "method": "Ours (three-axis+RR_QAT quality)",
                 "PSNR": fmt(ours["PSNR"]),
                 "SSIM": fmt(ours["SSIM"], 6),
                 "LPIPS": fmt(ours["LPIPS"], 6),
@@ -270,7 +270,7 @@ def write_conclusion(path, ours_train, ours_truck, ours_avg, per_scene, averages
         return 100.0 * (1.0 - float(ours["Size_MB"]) / float(baseline["Size_MB"]))
 
     lines = []
-    lines.append("# T&T FOUR_STATE+RR_QAT 对照 tab:tandt_full")
+    lines.append("# T&T three-axis+RR_QAT 对照 tab:tandt_full")
     lines.append("")
     lines.append("数字来自解码后的 codec_eval.json，不是训练日志里的单视角代理 PSNR。解码器仍是显式 3DGS，对比归入 Vanilla-GS-based，不与 Scaffold-GS 方法混成同一表示。")
     lines.append("")

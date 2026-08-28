@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Tanks and Temples train + truck: FOUR_STATE + RR_QAT end-to-end compression.
+# Tanks and Temples train + truck: three-axis densify + RR_QAT end-to-end compression.
 # Uses scripts/run_three_axis_scene.sh. Two free GPUs run in parallel; one GPU is serial.
 #
 # Example:
-#   FOUR_STATE=1 RR_QAT=1 RR_PRESET=quality GPU_TRAIN=0 GPU_TRUCK=3 \
+#   RR_QAT=1 RR_PRESET=quality GPU_TRAIN=0 GPU_TRUCK=3 \
 #     bash scripts/run_tandt_rr_qat.sh
 
 set -euo pipefail
@@ -11,7 +11,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${ROOT}"
 
-export FOUR_STATE="${FOUR_STATE:-1}"
 export RR_QAT="${RR_QAT:-1}"
 export RR_PRESET="${RR_PRESET:-quality}"
 
@@ -72,7 +71,6 @@ launch_one() {
     nohup env \
         GPU_ID="${gpu}" \
         DATA_DIR="${data}" \
-        FOUR_STATE="${FOUR_STATE}" \
         RR_QAT="${RR_QAT}" \
         RR_PRESET="${RR_PRESET}" \
         bash "${ROOT}/scripts/run_three_axis_scene.sh" \
@@ -105,7 +103,7 @@ wait_run_dir() {
     return 1
 }
 
-echo "FOUR_STATE=${FOUR_STATE} RR_QAT=${RR_QAT} RR_PRESET=${RR_PRESET} MODE=${MODE}"
+echo "RR_QAT=${RR_QAT} RR_PRESET=${RR_PRESET} MODE=${MODE}"
 
 if [[ "${MODE}" == "parallel" ]]; then
     TRAIN_PID="$(launch_one train "${GPU_TRAIN}" "${TRAIN_DATA}")"
@@ -117,7 +115,7 @@ else
     : > "${SERIAL_LOG}"
     nohup bash -c "
         set -euo pipefail
-        export FOUR_STATE='${FOUR_STATE}' RR_QAT='${RR_QAT}' RR_PRESET='${RR_PRESET}'
+        export RR_QAT='${RR_QAT}' RR_PRESET='${RR_PRESET}'
         export GPU_ID='${GPU_TRAIN}' DATA_DIR='${TRAIN_DATA}'
         bash '${ROOT}/scripts/run_three_axis_scene.sh'
         export GPU_ID='${GPU_TRUCK}' DATA_DIR='${TRUCK_DATA}'
@@ -132,15 +130,14 @@ fi
 
 python - "${LAUNCH_JSON}" "${MODE}" "${GPU_TRAIN}" "${GPU_TRUCK}" \
     "${TRAIN_PID}" "${TRUCK_PID}" "${TRAIN_RUN_DIR}" "${TRUCK_RUN_DIR}" \
-    "${TRAIN_DATA}" "${TRUCK_DATA}" "${FOUR_STATE}" "${RR_QAT}" "${RR_PRESET}" <<'PY'
+    "${TRAIN_DATA}" "${TRUCK_DATA}" "${RR_QAT}" "${RR_PRESET}" <<'PY'
 import json, os, sys, time
 path = sys.argv[1]
 payload = {
     "mode": sys.argv[2],
     "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-    "four_state": sys.argv[11],
-    "rr_qat": sys.argv[12],
-    "rr_preset": sys.argv[13],
+    "rr_qat": sys.argv[11],
+    "rr_preset": sys.argv[12],
     "train": {
         "gpu": int(sys.argv[3]),
         "pid": int(sys.argv[5]),

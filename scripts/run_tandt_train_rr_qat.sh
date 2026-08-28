@@ -8,7 +8,6 @@ DATA_DIR="${DATA_DIR:-/mnt/dataset/lsh/xwj/data/tandt/train}"
 
 export DATA_DIR
 export GPU_ID="${GPU_ID:-0}"
-export FOUR_STATE="${FOUR_STATE:-1}"
 export RR_QAT=1
 export RR_CODEC="${RR_CODEC:-rrgs3}"
 export RR_PRESET="${RR_PRESET:-balanced}"

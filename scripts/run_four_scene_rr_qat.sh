@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Four-scene FOUR_STATE + RRGS3 quality QAT, resumed from chkpnt15000.pth.
+# Four-scene RRGS3 quality QAT, resumed from chkpnt15000.pth.
 # Uses scripts/run_three_axis_scene.sh. Default GPUs: 7=train, 0=playroom, 6=drjohnson, 2=truck.
 # Truck is launched on GPU 2 first; on CUDA OOM it queues until another card frees.
 #
@@ -11,7 +11,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${ROOT}"
 
-export FOUR_STATE="${FOUR_STATE:-1}"
 export RR_QAT="${RR_QAT:-1}"
 export RR_CODEC="${RR_CODEC:-rrgs3}"
 export RR_PRESET="${RR_PRESET:-quality}"
@@ -44,7 +43,7 @@ done
 
 echo "=== GPU status ==="
 nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu --format=csv
-echo "FOUR_STATE=${FOUR_STATE} RR_QAT=${RR_QAT} RR_CODEC=${RR_CODEC} RR_PRESET=${RR_PRESET} RR_QAT_MAX_INITIAL_PSNR_DROP=${RR_QAT_MAX_INITIAL_PSNR_DROP}"
+echo "RR_QAT=${RR_QAT} RR_CODEC=${RR_CODEC} RR_PRESET=${RR_PRESET} RR_QAT_MAX_INITIAL_PSNR_DROP=${RR_QAT_MAX_INITIAL_PSNR_DROP}"
 echo "GPU map: train=${GPU_TRAIN} playroom=${GPU_PLAYROOM} drjohnson=${GPU_DRJOHNSON} truck=${GPU_TRUCK}"
 
 launch_one() {
@@ -58,7 +57,6 @@ launch_one() {
         GPU_ID="${gpu}" \
         DATA_DIR="${data}" \
         START_CHECKPOINT="${ckpt}" \
-        FOUR_STATE="${FOUR_STATE}" \
         RR_QAT="${RR_QAT}" \
         RR_CODEC="${RR_CODEC}" \
         RR_PRESET="${RR_PRESET}" \
@@ -109,7 +107,6 @@ launch_truck_with_oom_queue() {
         DATA='${data}'
         CKPT='${ckpt}'
         PREFERRED='${preferred_gpu}'
-        FOUR_STATE='${FOUR_STATE}'
         RR_QAT='${RR_QAT}'
         RR_CODEC='${RR_CODEC}'
         RR_PRESET='${RR_PRESET}'
@@ -128,7 +125,7 @@ launch_truck_with_oom_queue() {
             : > \"\${OUTER}\"
             echo \"[\$(date +%F\ %T)] launching truck on GPU \${gpu}\" | tee -a \"\${WRAP}\"
             env GPU_ID=\"\${gpu}\" DATA_DIR=\"\${DATA}\" START_CHECKPOINT=\"\${CKPT}\" \
-                FOUR_STATE=\"\${FOUR_STATE}\" RR_QAT=\"\${RR_QAT}\" RR_CODEC=\"\${RR_CODEC}\" RR_PRESET=\"\${RR_PRESET}\" \
+                RR_QAT=\"\${RR_QAT}\" RR_CODEC=\"\${RR_CODEC}\" RR_PRESET=\"\${RR_PRESET}\" \
                 RR_QAT_MAX_INITIAL_PSNR_DROP=\"\${RR_QAT_MAX_INITIAL_PSNR_DROP}\" \
                 bash \"\${ROOT}/scripts/run_three_axis_scene.sh\" >> \"\${OUTER}\" 2>&1
         }
@@ -209,7 +206,6 @@ path = ${LAUNCH_JSON@Q}
 outdir = os.path.dirname(path)
 payload = {
     "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-    "four_state": ${FOUR_STATE@Q},
     "rr_qat": ${RR_QAT@Q},
     "rr_codec": ${RR_CODEC@Q},
     "rr_preset": ${RR_PRESET@Q},

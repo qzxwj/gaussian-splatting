@@ -7,8 +7,8 @@ At each densification event:
   sample K training views without replacement
   -> render RGB, per-pixel L1 (channel-mean of |pred-gt|)
   -> min-max normalize, metric_map = I(M > tau)
-  -> rasterize both the high-error mask and an all-ones footprint mask
-  -> s_d = high-error footprint hits / total projected-footprint hits
+  -> rasterize with get_flag / metric_map to count high-error footprint hits
+  -> s_d = mean over K views (float sum/K, not floor)
 
 """
 
@@ -45,8 +45,7 @@ def compute_vcd_score(
     """Compute per-Gaussian VCD recall scores without changing the model."""
     sampled_views, k_used = sample_training_views(cameras, K)
     n_gaussians = int(gaussians.get_xyz.shape[0])
-    high_error_counts = torch.zeros(n_gaussians, device="cuda", dtype=torch.float32)
-    footprint_counts = torch.zeros_like(high_error_counts)
+    total_counts = torch.zeros(n_gaussians, device="cuda", dtype=torch.float32)
 
     with torch.no_grad():
         for view in sampled_views:
@@ -85,24 +84,6 @@ def compute_vcd_score(
                 raise RuntimeError(
                     f"metric_count length {int(counts.shape[0])} != N={n_gaussians}"
                 )
-            high_error_counts += counts.to(dtype=torch.float32)
+            total_counts += counts.to(dtype=torch.float32)
 
-            footprint_pkg = render(
-                view,
-                gaussians,
-                pipe,
-                background,
-                separate_sh=separate_sh,
-                use_trained_exp=use_trained_exp,
-                get_flag=True,
-                metric_map=torch.ones_like(metric_map),
-            )
-            total = footprint_pkg["accum_metric_counts"]
-            if total is None or int(total.shape[0]) != n_gaussians:
-                raise RuntimeError("Rasterizer returned invalid total footprint counts")
-            footprint_counts += total.to(dtype=torch.float32)
-
-    # A fraction rather than a raw pixel count prevents large projected
-    # Gaussians from being classified as high-error merely due to footprint area.
-    score = high_error_counts / footprint_counts.clamp_min(1.0)
-    return torch.where(footprint_counts > 0, score, torch.zeros_like(score))
+    return total_counts / float(k_used)

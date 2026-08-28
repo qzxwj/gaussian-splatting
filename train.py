@@ -35,15 +35,6 @@ from utils.three_axis_densification import (
     densification_grads,
     has_active_geometry_groups,
 )
-from utils.structure_groups import compute_visibility_signatures
-from utils.four_state_structure import (
-    FourStateConfig,
-    FourStateTracker,
-    build_four_state_decision,
-    find_replaceability_candidates,
-    verify_redundancy_counterfactual,
-    apply_recycle_with_validation,
-)
 from utils.rr_qat import RRQATConfig
 from utils.rr_paper_codec import PaperCodecConfig
 from utils.rr_ecvq import RRGS3Config
@@ -161,10 +152,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     grouping_config = grouping_config_from_args(opt)
     densify_sps_computer = None
     three_axis_config = None
-    four_state_tracker = None
     rr_qat_config = None
-    if opt.four_state_structure and not opt.three_axis_densify:
-        raise ValueError("--four_state_structure requires --three_axis_densify")
     if opt.rr_qat and not opt.three_axis_densify:
         raise ValueError("--rr_qat requires --three_axis_densify")
     if opt.rr_qat:
@@ -260,8 +248,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         densify_sps_computer = SPSComputer(SPSConfig.from_args(opt))
         three_axis_config = ThreeAxisConfig.from_args(opt)
         three_axis_config.validate()
-        if opt.four_state_structure:
-            four_state_tracker = FourStateTracker(FourStateConfig.from_args(opt))
         print(
             f"Three-axis densification: regroup={opt.geometry_group_interval}, "
             f"policy={opt.three_axis_interval}, SPS views={opt.three_axis_sps_views}",
@@ -401,10 +387,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         "n_budget_eligible_after", "n_budget_suppressed", "sps_low_threshold",
         "sps_views", "n_clone", "n_split", "n_selected", "vcd_seconds",
         "regroup_seconds", "sps_seconds", "policy_seconds", "total_seconds",
-        "n_under_represented_groups", "n_misallocated_groups",
-        "n_reasonable_groups", "n_redundant_groups",
-        "n_verified_redundant", "n_recycle", "n_four_state_prune",
-        "group_error_threshold",
     ]
     if opt.three_axis_densify:
         three_axis_path = os.path.join(dataset.model_path, "three_axis_events.csv")
@@ -879,20 +861,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         and iteration % opt.geometry_group_interval == 0
                     ):
                         regroup_t0 = time.perf_counter()
-                        visibility_signatures = None
-                        if opt.four_state_structure:
-                            visibility_signatures = compute_visibility_signatures(
-                                gaussians, scene.getTrainCameras(), render, pipe, background,
-                                n_views=opt.visibility_group_views,
-                                separate_sh=SPARSE_ADAM_AVAILABLE,
-                                use_trained_exp=dataset.train_test_exp,
-                            )
-                        info = gaussians.regroup_geometry(
-                            config=grouping_config,
-                            visibility_signatures=visibility_signatures,
-                        )
-                        if four_state_tracker is not None:
-                            four_state_tracker.reset()
+                        info = gaussians.regroup_geometry(config=grouping_config)
                         regroup_seconds = time.perf_counter() - regroup_t0
                         regrouped = True
                         latest_geometry_stats = info
@@ -952,65 +921,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                 "sps_low_threshold": "",
                                 "sps_views": 0,
                             }
-                        if opt.four_state_structure:
-                            if sps_scores is None:
-                                sps_t0 = time.perf_counter()
-                                sps_scores, sps_stats = densify_sps_computer.compute(
-                                    gaussians, scene.getTrainCameras(), render, pipe, background,
-                                    separate_sh=SPARSE_ADAM_AVAILABLE,
-                                    use_trained_exp=dataset.train_test_exp,
-                                )
-                                sps_seconds += time.perf_counter() - sps_t0
-                            four_t0 = time.perf_counter()
-                            grouping_inputs = gaussians._grouping_inputs()
-                            candidate_mask, _, _ = find_replaceability_candidates(
-                                gaussians.geometry_group_id.long(),
-                                gaussians.geometry_is_cluster,
-                                grouping_inputs[0], grouping_inputs[2], grouping_inputs[3],
-                                grouping_inputs[1], sps_scores,
-                                four_state_tracker.config,
-                            )
-                            verified_redundant = verify_redundancy_counterfactual(
-                                gaussians, candidate_mask, scene.getTrainCameras(),
-                                render, pipe, background,
-                                max_candidates=opt.counterfactual_max_candidates,
-                                n_views=opt.counterfactual_views,
-                                mean_tolerance=opt.counterfactual_mean_tolerance,
-                                view_tolerance=opt.counterfactual_view_tolerance,
-                                separate_sh=SPARSE_ADAM_AVAILABLE,
-                                use_trained_exp=dataset.train_test_exp,
-                            )
-                            four_decision = build_four_state_decision(
-                                gaussians.geometry_group_id.long(),
-                                gaussians.geometry_is_cluster,
-                                vcd_score, sps_scores, verified_redundant,
-                                four_state_tracker,
-                            )
-                            gaussians.compression_state_id = four_decision.point_state.clone()
-                            policy_mask = four_decision.policy_mask
-                            accepted_recycle = apply_recycle_with_validation(
-                                gaussians,
-                                four_decision.donor_indices,
-                                four_decision.recipient_indices,
-                                scene.getTrainCameras(), render, pipe, background,
-                                n_views=opt.counterfactual_views,
-                                mean_tolerance=opt.counterfactual_mean_tolerance,
-                                view_tolerance=opt.counterfactual_view_tolerance,
-                                separate_sh=SPARSE_ADAM_AVAILABLE,
-                                use_trained_exp=dataset.train_test_exp,
-                            )
-                            policy_stats.update(four_decision.stats)
-                            policy_stats["n_recycle"] = accepted_recycle
-                            policy_stats["sps_views"] = sps_stats["gradient_views"]
-                            policy_seconds += time.perf_counter() - four_t0
-                            if bool(four_decision.prune_mask.any()):
-                                keep = ~four_decision.prune_mask
-                                gaussians.prune_points(four_decision.prune_mask)
-                                radii = radii[keep]
-                                vcd_score = vcd_score[keep]
-                                sps_scores = sps_scores[keep]
-                                grads_for_policy = grads_for_policy[keep]
-                                policy_mask = policy_mask[keep]
                         if regrouped:
                             active_dump = (
                                 torch.linalg.vector_norm(
@@ -1111,18 +1021,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             if opt.three_axis_densify and iteration == opt.densify_until_iter:
                 group_start = time.perf_counter()
-                visibility_signatures = None
-                if opt.four_state_structure or opt.rr_qat:
-                    visibility_signatures = compute_visibility_signatures(
-                        gaussians, scene.getTrainCameras(), render, pipe, background,
-                        n_views=opt.visibility_group_views,
-                        separate_sh=SPARSE_ADAM_AVAILABLE,
-                        use_trained_exp=dataset.train_test_exp,
-                    )
-                info = gaussians.regroup_geometry(
-                    config=grouping_config,
-                    visibility_signatures=visibility_signatures,
-                )
+                info = gaussians.regroup_geometry(config=grouping_config)
                 if opt.rr_qat:
                     rr_info = gaussians.build_rr_layout(
                         opt.rr_codec_group_min_size,

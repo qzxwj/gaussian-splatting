@@ -63,10 +63,7 @@ def multi_criteria_dbscan(
     eps_spatial: float,
     eps_direction: float,
     eps_color: float,
-    min_samples: int = 5,
-    log_scales: torch.Tensor = None,
-    eps_log_scale: float = float("inf"),
-    eps_anisotropy: float = float("inf"),
+    min_samples: int = 5
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Perform multi-criteria DBSCAN clustering on Gaussians.
@@ -120,7 +117,6 @@ def multi_criteria_dbscan(
     xyz_np = xyz.cpu().numpy()
     directions_np = directions.cpu().numpy()
     colors_np = colors.cpu().numpy()
-    log_scales_np = None if log_scales is None else log_scales.detach().cpu().numpy()
     
     if KDTree is None or coo_matrix is None or connected_components is None:
         if N > 10_000:
@@ -170,16 +166,6 @@ def multi_criteria_dbscan(
     compatible = (direction_distance <= float(eps_direction)) & (
         color_distance <= float(eps_color)
     )
-    if log_scales_np is not None:
-        scale_distance = np.linalg.norm(
-            log_scales_np[candidate_rows] - log_scales_np[candidate_cols], axis=1
-        )
-        anisotropy = log_scales_np.max(axis=1) - log_scales_np.min(axis=1)
-        anisotropy_distance = np.abs(
-            anisotropy[candidate_rows] - anisotropy[candidate_cols]
-        )
-        compatible &= scale_distance <= float(eps_log_scale)
-        compatible &= anisotropy_distance <= float(eps_anisotropy)
     rows = candidate_rows[compatible]
     cols = candidate_cols[compatible]
     counts = np.bincount(rows, minlength=N)
