@@ -26,23 +26,22 @@ from tqdm import tqdm
 from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
-from utils.sps_computation import SPSComputer, SPSConfig
-from utils.vcd_densification import compute_vcd_score
-from utils.grouping import config_from_args as grouping_config_from_args
-from utils.three_axis_densification import (
-    ThreeAxisConfig,
-    build_three_axis_decision,
-    densification_grads,
-    has_active_geometry_groups,
+from densification.spatio_spectral_importance import SpatioSpectralImportance, SpatioSpectralConfig
+from densification.multiview_error import compute_multiview_error_score
+from densification.spatial_grouping import config_from_args as grouping_config_from_args
+from densification.multi_cue_budgeted_densification import (
+    MultiCueBudgetConfig,
+    build_densification_decision,
+    densification_gradients,
+    has_active_spatial_groups,
 )
-from utils.rr_qat import RRQATConfig
-from utils.rr_paper_codec import PaperCodecConfig
-from utils.rr_ecvq import RRGS3Config
-from utils.rr_schedule import (
-    rr_qat_strength,
-    rr_rate_weight,
-    rr_training_stage,
-    validate_rr_schedule,
+from compression.quantization import QuantizationConfig
+from compression.scene_codec import SceneCodecConfig
+from compression.training_schedule import (
+    compression_qat_strength,
+    compression_rate_weight,
+    compression_training_stage,
+    validate_compression_schedule,
 )
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -103,23 +102,23 @@ def _write_nonfinite_diagnostic(model_path, iteration, stage, failed):
 
 def _save_checkpoint_with_metadata(gaussians, model_path, iteration, opt):
     checkpoint_path = os.path.join(model_path, "chkpnt{}.pth".format(iteration))
-    torch.save((gaussians.capture(), iteration), checkpoint_path)
+    torch.save({
+        "format": "compressed_gaussian_checkpoint",
+        "version": 1,
+        "iteration": int(iteration),
+        "training_state": gaussians.capture(),
+    }, checkpoint_path)
     metadata = {
         "iteration": int(iteration),
         "next_iteration": int(iteration) + 1,
-        "rr_stage": rr_training_stage(iteration, opt) if opt.rr_qat else "disabled",
-        "rr_qat_from_iter": int(opt.rr_qat_from_iter),
-        "rr_rate_from_iter": int(opt.rr_rate_from_iter),
-        "rr_rate_warmup": int(opt.rr_rate_warmup),
-        "rr_lambda_rate": float(opt.rr_lambda_rate),
-        "rr_v3_rate_weight": float(opt.rr_v3_rate_weight),
-        "rr_qat_warmup": int(opt.rr_qat_warmup),
-        "rr_mask_from_iter": int(opt.rr_mask_from_iter),
-        "rr_codec": opt.rr_codec,
-        "rr_entropy_assignment_from_iter": int(opt.rr_entropy_assignment_from_iter),
-        "rr_reselect_start_iter": int(opt.rr_reselect_start_iter),
-        "rr_reselect_end_iter": int(opt.rr_reselect_end_iter),
-        "rr_reselect_interval": int(opt.rr_reselect_interval),
+        "compression_stage": compression_training_stage(iteration, opt) if opt.compression_qat else "disabled",
+        "compression_qat_from_iter": int(opt.compression_qat_from_iter),
+        "compression_rate_from_iter": int(opt.compression_rate_from_iter),
+        "compression_rate_warmup": int(opt.compression_rate_warmup),
+        "compression_rate_update_interval": int(opt.compression_rate_update_interval),
+        "compression_lambda_rate": float(opt.compression_lambda_rate),
+        "compression_qat_warmup": int(opt.compression_qat_warmup),
+        "compression_method": "causal_geometry_and_sh_residuals",
     }
     with open(checkpoint_path + ".json", "w", encoding="utf-8") as handle:
         json.dump(metadata, handle, indent=2, sort_keys=True)
@@ -134,11 +133,18 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type)
     scene = Scene(dataset, gaussians)
     gaussians.training_setup(opt)
-    rr_layout_ready = False
+    compression_layout_ready = False
     if checkpoint:
-        model_params, first_iter = torch.load(checkpoint)
-        gaussians.restore(model_params, opt)
-        rr_layout_ready = len(model_params) >= 17 and gaussians.has_rr_layout()
+        checkpoint_state = torch.load(checkpoint)
+        if (
+            not isinstance(checkpoint_state, dict)
+            or checkpoint_state.get("format") != "compressed_gaussian_checkpoint"
+            or checkpoint_state.get("version") != 1
+        ):
+            raise ValueError("unsupported checkpoint schema")
+        first_iter = int(checkpoint_state["iteration"])
+        gaussians.restore(checkpoint_state["training_state"], opt)
+        compression_layout_ready = gaussians.has_compression_layout()
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
@@ -150,150 +156,120 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     depth_l1_weight = get_expon_lr_func(opt.depth_l1_weight_init, opt.depth_l1_weight_final, max_steps=opt.iterations)
 
     grouping_config = grouping_config_from_args(opt)
-    densify_sps_computer = None
-    three_axis_config = None
-    rr_qat_config = None
-    if opt.rr_qat and not opt.three_axis_densify:
-        raise ValueError("--rr_qat requires --three_axis_densify")
-    if opt.rr_qat:
-        if opt.rr_codec not in ("rrgs3", "paper", "legacy"):
-            raise ValueError("--rr_codec must be rrgs3, paper, or legacy")
-        if opt.rr_preset not in ("quality", "balanced", "aggressive"):
-            raise ValueError("invalid --rr_preset")
-        if opt.rr_codec in ("rrgs3", "paper") and opt.optimizer_type != "default":
-            raise ValueError("RRGS2/RRGS3 QAT currently requires --optimizer_type default")
-        if opt.rr_codec == "rrgs3":
-            if not (
-                opt.densify_until_iter < opt.rr_qat_from_iter
-                <= opt.rr_rate_from_iter
-                <= opt.rr_entropy_assignment_from_iter <= opt.iterations
-            ):
-                raise ValueError(
-                    "RRGS3 schedule must satisfy densify < QAT <= rate "
-                    "<= entropy assignment <= iterations"
-                )
-            validate_rr_schedule(opt)
-            if opt.rr_qat_max_initial_psnr_drop < 0:
-                raise ValueError("--rr_qat_max_initial_psnr_drop must be non-negative")
-            if opt.rr_reselect_interval < 0:
-                raise ValueError("--rr_reselect_interval cannot be negative")
-            if opt.rr_reselect_interval > 0 and not (
-                opt.rr_qat_from_iter < opt.rr_reselect_start_iter
-                <= opt.rr_reselect_end_iter < opt.iterations
-                and 0.0 <= opt.rr_reselect_margin < 1.0
-            ):
-                raise ValueError("invalid RRGS3 topology reselection schedule")
-        else:
-            validate_rr_schedule(opt)
-        if opt.rr_lambda_rate < 0:
-            raise ValueError("invalid RR rate schedule")
-        if opt.rr_codec_group_min_size < 1 or opt.rr_codec_group_max_size < opt.rr_codec_group_min_size:
-            raise ValueError("invalid RR codec group bounds")
-        if opt.rr_codec != "rrgs3" and (
-            opt.rr_vq_codebook_size < 2 or opt.rr_vq_codebook_size > 256
+    densify_spatio_spectral_computer = None
+    densification_config = None
+    compression_quantization_config = None
+    codec_probe_iterations = set()
+    if getattr(opt, "compression_probe_iterations", "").strip():
+        try:
+            codec_probe_iterations = {
+                int(value.strip())
+                for value in opt.compression_probe_iterations.split(",")
+                if value.strip()
+            }
+        except ValueError as error:
+            raise ValueError(
+                "--compression_probe_iterations must be comma-separated integers"
+            ) from error
+        if any(
+            value <= opt.densify_until_iter or value >= opt.iterations
+            for value in codec_probe_iterations
         ):
-            raise ValueError("--rr_vq_codebook_size must be in [2, 256]")
-        if opt.rr_context_lr <= 0 or opt.rr_vq_loss_weight < 0:
-            raise ValueError("invalid RR paper optimizer settings")
-        if opt.rr_codec == "paper":
-            paper_settings = PaperCodecConfig.for_preset(opt.rr_preset).values
-            rr_qat_config = RRQATConfig(
-                xyz_absolute_bits=paper_settings["xyz_bits"],
-                xyz_residual_step=paper_settings["xyz_residual_step"],
-                scale_step=paper_settings["scale_step"],
-                rotation_step=paper_settings["rotation_step"],
-                opacity_step=paper_settings["opacity_step"],
-                feature_step=paper_settings["dc_step"],
-                header_bytes=opt.rr_rate_header_bytes,
-                rate_sample_size=opt.rr_rate_sample_size,
+            raise ValueError(
+                "codec probes must be after topology freeze and before --iterations"
             )
-        elif opt.rr_codec == "legacy":
-            rr_qat_config = RRQATConfig.from_args(opt)
-        else:
-            rr_qat_config = RRGS3Config.from_args(opt)
-        rr_qat_config.validate()
-        quantization_manifest = rr_qat_config.as_dict()
+    if opt.compression_qat and not opt.multi_cue_densify:
+        raise ValueError("--compression_qat requires --multi_cue_densify")
+    if opt.compression_qat:
+        if opt.optimizer_type != "default":
+            raise ValueError("compression QAT requires --optimizer_type default")
+        validate_compression_schedule(opt)
+        if not (
+            opt.compression_rate_from_iter
+            <= opt.compression_freeze_codebooks_from_iter
+            <= opt.compression_freeze_gates_from_iter
+            <= opt.iterations
+        ):
+            raise ValueError(
+                "compression freeze schedule must satisfy rate <= codebooks "
+                "<= gates <= iterations"
+            )
+        if opt.compression_lambda_rate < 0:
+            raise ValueError("invalid compression rate schedule")
+        if opt.compression_rate_update_interval < 1:
+            raise ValueError("--compression_rate_update_interval must be at least 1")
+        if opt.compression_group_min_size < 1 or opt.compression_group_max_size < opt.compression_group_min_size:
+            raise ValueError("invalid compression group bounds")
+        if opt.appearance_vq_codebook_size < 2 or opt.appearance_vq_codebook_size > 256:
+            raise ValueError("--appearance_vq_codebook_size must be in [2, 256]")
+        if opt.appearance_context_lr <= 0 or opt.appearance_vq_loss_weight < 0:
+            raise ValueError("invalid causal compression optimizer settings")
+        compression_settings = SceneCodecConfig().values
+        compression_quantization_config = QuantizationConfig(
+            xyz_absolute_bits=compression_settings["xyz_bits"],
+            xyz_residual_step=compression_settings["xyz_residual_step"],
+            scale_step=compression_settings["scale_step"],
+            rotation_step=compression_settings["rotation_step"],
+            opacity_step=compression_settings["opacity_step"],
+            feature_step=compression_settings["dc_step"],
+            header_bytes=opt.compression_rate_header_bytes,
+            rate_sample_size=opt.compression_rate_sample_size,
+        )
+        compression_quantization_config.validate()
+        quantization_manifest = compression_quantization_config.as_dict()
         quantization_manifest.update({
-            "codec": opt.rr_codec,
-            "preset": opt.rr_preset,
-            "codec_group_min_size": opt.rr_codec_group_min_size,
-            "codec_group_max_size": opt.rr_codec_group_max_size,
-            "vq_codebook_size": opt.rr_vq_codebook_size,
-            "vq_loss_weight": opt.rr_vq_loss_weight,
-            "context_learning_rate": opt.rr_context_lr,
-            "learned_keep_gate": opt.rr_codec in ("rrgs3", "paper"),
+            "geometry_model": "causal_geometry_residuals",
+            "appearance_model": "causal_sh_residuals",
+            "codec_group_min_size": opt.compression_group_min_size,
+            "codec_group_max_size": opt.compression_group_max_size,
+            "vq_codebook_size": opt.appearance_vq_codebook_size,
+            "vq_loss_weight": opt.appearance_vq_loss_weight,
+            "sh_rank": compression_settings["sh_rank"],
+            "rvq_stages": compression_settings["rvq_stages"],
+            "freeze_codebooks_from_iter": opt.compression_freeze_codebooks_from_iter,
+            "freeze_gates_from_iter": opt.compression_freeze_gates_from_iter,
+            "context_learning_rate": opt.appearance_context_lr,
+            "learned_keep_gate": True,
             "densify_until_iter": opt.densify_until_iter,
-            "qat_from_iter": opt.rr_qat_from_iter,
-            "rate_from_iter": opt.rr_rate_from_iter,
-            "rate_warmup": opt.rr_rate_warmup,
-            "lambda_rate": opt.rr_lambda_rate,
-            "v3_rate_weight": opt.rr_v3_rate_weight,
-            "qat_warmup": opt.rr_qat_warmup,
-            "mask_from_iter": opt.rr_mask_from_iter,
-            "max_initial_psnr_drop": opt.rr_qat_max_initial_psnr_drop,
-            "rate_loss_from_iter": opt.rr_rate_from_iter,
-            "entropy_assignment_from_iter": opt.rr_entropy_assignment_from_iter,
-            "group_mask_lambda": opt.rr_group_mask_lambda,
-            "group_mask_learning_rate": opt.rr_group_mask_lr,
-            "reselect_start_iter": opt.rr_reselect_start_iter,
-            "reselect_end_iter": opt.rr_reselect_end_iter,
-            "reselect_interval": opt.rr_reselect_interval,
-            "reselect_margin": opt.rr_reselect_margin,
+            "qat_from_iter": opt.compression_qat_from_iter,
+            "rate_from_iter": opt.compression_rate_from_iter,
+            "rate_update_interval": opt.compression_rate_update_interval,
+            "rate_warmup": opt.compression_rate_warmup,
+            "lambda_rate": opt.compression_lambda_rate,
+            "qat_warmup": opt.compression_qat_warmup,
+            "rate_loss_from_iter": opt.compression_rate_from_iter,
         })
-        with open(os.path.join(dataset.model_path, "rr_quantization.json"), "w", encoding="utf-8") as handle:
+        with open(os.path.join(dataset.model_path, "compression_config.json"), "w", encoding="utf-8") as handle:
             json.dump(quantization_manifest, handle, indent=2, sort_keys=True)
-    if opt.three_axis_densify:
-        if opt.geometry_group_interval <= 0 or opt.three_axis_interval <= 0:
-            raise ValueError("three-axis intervals must be positive")
-        densify_sps_computer = SPSComputer(SPSConfig.from_args(opt))
-        three_axis_config = ThreeAxisConfig.from_args(opt)
-        three_axis_config.validate()
+    if opt.multi_cue_densify:
+        policy_interval = int(opt.densification_policy_interval)
+        if opt.spatial_group_interval <= 0 or opt.densification_interval <= 0 or policy_interval <= 0:
+            raise ValueError("multi-cue intervals must be positive")
+        if policy_interval % int(opt.densification_interval) != 0:
+            raise ValueError(
+                "densification_policy_interval must be a multiple of densification_interval"
+            )
+        densify_spatio_spectral_computer = SpatioSpectralImportance(SpatioSpectralConfig.from_args(opt))
+        densification_config = MultiCueBudgetConfig.from_args(opt)
+        densification_config.validate()
         print(
-            f"Three-axis densification: regroup={opt.geometry_group_interval}, "
-            f"policy={opt.three_axis_interval}, SPS views={opt.three_axis_sps_views}",
+            f"Multi-cue densification: regroup={opt.spatial_group_interval}, "
+            f"densify={opt.densification_interval}, policy={policy_interval}, "
+            f"spatio-spectral importance views={opt.densification_spatio_spectral_views}",
             flush=True,
         )
-    if opt.rr_qat and first_iter >= opt.densify_until_iter:
-        if not gaussians.has_rr_layout():
-            gaussians.build_rr_layout(
-                opt.rr_codec_group_min_size, opt.rr_codec_group_max_size
+    if opt.compression_qat and first_iter >= opt.densify_until_iter:
+        if not gaussians.has_compression_layout():
+            gaussians.build_compression_layout(
+                opt.compression_group_min_size, opt.compression_group_max_size
             )
-        rr_layout_ready = True
-        if opt.rr_codec == "paper" and gaussians.rr_paper_qat is None:
-            gaussians.initialize_rr_paper_qat(
-                opt.rr_preset, opt.rr_vq_codebook_size,
-                opt.rr_rate_sample_size,
+        compression_layout_ready = True
+        if gaussians.appearance_model is None:
+            gaussians.initialize_causal_sh_residuals(
+                opt.appearance_vq_codebook_size,
+                opt.compression_rate_sample_size,
             )
-        if opt.rr_codec == "paper":
-            gaussians.attach_rr_paper_optimizer(opt.rr_context_lr)
-        elif opt.rr_codec == "rrgs3":
-            if (
-                gaussians.rr_v3_qat is not None
-                and not (
-                    gaussians.rr_v3_qat.uses_group_xyz_normalization
-                    or gaussians.rr_v3_qat.uses_level_xyz_normalization
-                )
-            ):
-                if first_iter >= opt.rr_qat_from_iter:
-                    raise ValueError(
-                        "legacy RRGS3 checkpoint has already entered QAT; "
-                        "resume from the structure-finalization checkpoint "
-                        "or retrain"
-                    )
-                print(
-                    "[RESUME] Reinitializing legacy RRGS3 codebooks with "
-                    "stable level XYZ normalization", flush=True,
-                )
-                gaussians.discard_rr_v3_qat()
-            if gaussians.rr_v3_qat is None:
-                v3_info = gaussians.initialize_rr_v3_qat(rr_qat_config)
-                print(
-                    "[RESUME] RRGS3: roots={} representatives={} members={} quantizers={}".format(
-                        v3_info["n_roots"], v3_info["n_representatives"],
-                        v3_info["n_members"], v3_info["n_quantizers"],
-                    ), flush=True,
-                )
-            gaussians.attach_rr_v3_optimizer(opt)
+        gaussians.attach_appearance_optimizer(opt.appearance_context_lr)
 
     viewpoint_stack = scene.getTrainCameras().copy()
     viewpoint_indices = list(range(len(viewpoint_stack)))
@@ -313,7 +289,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         "iteration", "loss", "l1_loss", "psnr", "num_gaussians",
         "effective_gaussians", "sh_active_fraction",
         "active_leaf_groups", "active_supergroups", "group_pruned_gaussians",
-        "rr_stage", "rate_bpg", "rate_lambda",
+        "compression_stage", "rate_bpg", "rate_lambda",
     ])
     if not append_logs or os.path.getsize(train_log_path) == 0:
         log_writer.writeheader()
@@ -327,74 +303,32 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     if not append_logs or os.path.getsize(group_event_log_path) == 0:
         group_event_writer.writeheader()
         group_event_csv.flush()
-    topology_event_csv = None
-    topology_event_writer = None
-    rr_qat_diag_csv = None
-    rr_qat_diag_writer = None
-    rr_v3_stream_names = tuple(
-        prefix + "_" + attr
-        for prefix in ("rep", "member")
-        for attr in ("xyz", "scale", "rotation", "dc", "sh1", "sh2", "sh3")
-    )
-    if opt.rr_qat and opt.rr_codec == "rrgs3":
-        topology_path = os.path.join(dataset.model_path, "rr_topology_events.csv")
-        topology_event_csv = open(
-            topology_path, "a" if append_logs else "w", newline=""
-        )
-        topology_fields = [
-            "iteration", "leaf_swaps", "root_swaps", "rdo_improvement",
-            "mean_loss_before", "mean_loss_after", "max_loss_increase",
-            "accepted", "elapsed_seconds",
-        ]
-        topology_event_writer = csv.DictWriter(
-            topology_event_csv, fieldnames=topology_fields
-        )
-        if not append_logs or os.path.getsize(topology_path) == 0:
-            topology_event_writer.writeheader()
-            topology_event_csv.flush()
-        rr_qat_diag_path = os.path.join(dataset.model_path, "rr_qat_diagnostics.csv")
-        rr_qat_diag_csv = open(
-            rr_qat_diag_path, "a" if append_logs else "w", newline=""
-        )
-        rr_qat_diag_fields = [
-            "iteration", "stage", "quantization_strength", "mask_active",
-            "photometric_loss", "vq_loss", "vq_weight", "rate_loss",
-            "rate_weight", "gs_mask_loss", "sh_mask_loss", "group_mask_loss",
-            "xyz_world_rmse", "rate_bpg", "effective_gaussians",
-            "sh_active_fraction",
-        ] + ["vq_" + name for name in rr_v3_stream_names]
-        rr_qat_diag_writer = csv.DictWriter(
-            rr_qat_diag_csv, fieldnames=rr_qat_diag_fields
-        )
-        if not append_logs or os.path.getsize(rr_qat_diag_path) == 0:
-            rr_qat_diag_writer.writeheader()
-            rr_qat_diag_csv.flush()
-    three_axis_csv = None
-    three_axis_writer = None
+    densification_csv = None
+    densification_writer = None
     latest_geometry_stats = {
         "n_dbscan_clusters": int(torch.unique(
-            gaussians.geometry_group_id[gaussians.geometry_is_cluster]
+            gaussians.spatial_group_id[gaussians.spatial_is_cluster]
         ).numel()),
-        "n_geometry_groups": int(torch.unique(gaussians.geometry_group_id).numel()),
-        "n_noise": int((~gaussians.geometry_is_cluster).sum().item()),
+        "n_geometry_groups": int(torch.unique(gaussians.spatial_group_id).numel()),
+        "n_noise": int((~gaussians.spatial_is_cluster).sum().item()),
         "eps_spatial": 0.0,
     }
-    three_axis_dump_dir = os.path.join(dataset.model_path, "three_axis_dumps")
-    three_axis_fields = [
+    densification_dump_dir = os.path.join(dataset.model_path, "densification_dumps")
+    densification_fields = [
         "iteration", "n_gaussians", "regrouped", "n_dbscan_clusters",
         "n_geometry_groups", "n_noise", "eps_spatial", "n_active",
-        "n_candidate_groups", "n_low_sps_groups", "n_budget_eligible_before",
-        "n_budget_eligible_after", "n_budget_suppressed", "sps_low_threshold",
-        "sps_views", "n_clone", "n_split", "n_selected", "vcd_seconds",
-        "regroup_seconds", "sps_seconds", "policy_seconds", "total_seconds",
+        "n_candidate_groups", "n_low_spatio_spectral_groups", "n_budget_eligible_before",
+        "n_budget_eligible_after", "n_budget_suppressed", "spatio_spectral_low_threshold",
+        "spatio_spectral_views", "n_clone", "n_split", "n_selected", "multiview_error_seconds",
+        "regroup_seconds", "spatio_spectral_seconds", "policy_seconds", "total_seconds",
     ]
-    if opt.three_axis_densify:
-        three_axis_path = os.path.join(dataset.model_path, "three_axis_events.csv")
-        three_axis_csv = open(three_axis_path, "a" if append_logs else "w", newline="")
-        three_axis_writer = csv.DictWriter(three_axis_csv, fieldnames=three_axis_fields)
-        if not append_logs or os.path.getsize(three_axis_path) == 0:
-            three_axis_writer.writeheader()
-            three_axis_csv.flush()
+    if opt.multi_cue_densify:
+        densification_path = os.path.join(dataset.model_path, "densification_events.csv")
+        densification_csv = open(densification_path, "a" if append_logs else "w", newline="")
+        densification_writer = csv.DictWriter(densification_csv, fieldnames=densification_fields)
+        if not append_logs or os.path.getsize(densification_path) == 0:
+            densification_writer.writeheader()
+            densification_csv.flush()
 
     def record_grouping_event(iteration_value, reason, info, elapsed):
         n_pts = int(gaussians.get_xyz.shape[0])
@@ -417,130 +351,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         })
         group_event_csv.flush()
 
-    def rr_proxy_view_losses(
-        cameras, rate_constrained, update_index, masks_enabled=True,
-    ):
-        if not cameras:
-            return []
-        amount = min(int(opt.rr_reselect_views), len(cameras))
-        indices = np.linspace(0, len(cameras) - 1, amount).round().astype(np.int64)
-        values = []
-        try:
-            gaussians.enable_rr_v3_qat(
-                update_index=update_index,
-                rate_constrained=rate_constrained,
-                estimate_rate=False,
-                quantization_strength=1.0,
-                masks_enabled=masks_enabled,
-            )
-            with torch.no_grad():
-                for camera_index in indices.tolist():
-                    camera = cameras[camera_index]
-                    rendered = render(
-                        camera, gaussians, pipe, background,
-                        use_trained_exp=dataset.train_test_exp,
-                        separate_sh=SPARSE_ADAM_AVAILABLE,
-                    )["render"]
-                    if camera.alpha_mask is not None:
-                        rendered = rendered * camera.alpha_mask.cuda()
-                    target = camera.original_image.cuda()
-                    view_l1 = l1_loss(rendered, target)
-                    view_ssim = ssim(rendered, target)
-                    values.append(float((
-                        (1.0 - opt.lambda_dssim) * view_l1
-                        + opt.lambda_dssim * (1.0 - view_ssim)
-                    ).item()))
-        finally:
-            gaussians.clear_rr_qat_proxy()
-        return values
-
-    def validate_rr_v3_transition(iteration_value):
-        cameras = scene.getTrainCameras()
-        amount = min(int(opt.rr_reselect_views), len(cameras))
-        indices = np.linspace(0, len(cameras) - 1, amount).round().astype(np.int64)
-
-        def render_psnrs():
-            values = []
-            with torch.no_grad():
-                for camera_index in indices.tolist():
-                    camera = cameras[camera_index]
-                    rendered = render(
-                        camera, gaussians, pipe, background,
-                        use_trained_exp=dataset.train_test_exp,
-                        separate_sh=SPARSE_ADAM_AVAILABLE,
-                    )["render"]
-                    if camera.alpha_mask is not None:
-                        rendered = rendered * camera.alpha_mask.cuda()
-                    values.append(float(psnr(
-                        rendered, camera.original_image.cuda()
-                    ).mean().item()))
-            return values
-
-        baseline_psnr = render_psnrs()
-        try:
-            with torch.no_grad():
-                stats = gaussians.enable_rr_v3_qat(
-                    update_index=True, rate_constrained=False,
-                    estimate_rate=True, quantization_strength=1.0,
-                    masks_enabled=False,
-                )
-                proxy_psnr = render_psnrs()
-                vq_loss = float(gaussians.rr_v3_losses["vq_loss"].item())
-                xyz_rmse = float(
-                    gaussians.rr_v3_losses["xyz_world_rmse"].item()
-                )
-                rate_bpg_value = float(stats["bits_per_gaussian"].item())
-                stream_losses = {
-                    name: float(value.item())
-                    for name, value in gaussians.rr_v3_losses[
-                        "vq_stream_losses"
-                    ].items()
-                }
-        finally:
-            gaussians.clear_rr_qat_proxy()
-        baseline_mean = float(np.mean(baseline_psnr))
-        proxy_mean = float(np.mean(proxy_psnr))
-        drop = baseline_mean - proxy_mean
-        accepted = bool(
-            np.isfinite(proxy_mean) and np.isfinite(vq_loss)
-            and np.isfinite(xyz_rmse)
-            and drop <= float(opt.rr_qat_max_initial_psnr_drop)
-        )
-        payload = {
-            "iteration": int(iteration_value),
-            "views": indices.tolist(),
-            "baseline_psnr": baseline_psnr,
-            "proxy_psnr": proxy_psnr,
-            "baseline_mean_psnr": baseline_mean,
-            "proxy_mean_psnr": proxy_mean,
-            "psnr_drop": drop,
-            "max_allowed_psnr_drop": float(
-                opt.rr_qat_max_initial_psnr_drop
-            ),
-            "vq_loss": vq_loss,
-            "xyz_world_rmse": xyz_rmse,
-            "rate_bpg": rate_bpg_value,
-            "vq_stream_losses": stream_losses,
-            "accepted": accepted,
-        }
-        transition_path = os.path.join(
-            dataset.model_path, "rr_qat_transition.json"
-        )
-        with open(transition_path, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-        print(
-            "[ITER {}] RRGS3 hard-proxy gate: FP32={:.4f}dB QAT={:.4f}dB "
-            "drop={:.4f}dB limit={:.4f} accepted={}".format(
-                iteration_value, baseline_mean, proxy_mean, drop,
-                opt.rr_qat_max_initial_psnr_drop, accepted,
-            ), flush=True,
-        )
-        if not accepted:
-            raise FloatingPointError(
-                "RRGS3 hard QAT proxy failed transition gate; diagnostic "
-                "written to {}".format(transition_path)
-            )
-
     for iteration in range(first_iter, opt.iterations + 1):
         if network_gui.conn == None:
             network_gui.try_connect()
@@ -561,72 +371,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         gaussians.update_learning_rate(iteration)
 
-        if (
-            opt.rr_qat and opt.rr_codec == "rrgs3" and rr_layout_ready
-            and iteration == opt.rr_qat_from_iter
-        ):
-            validate_rr_v3_transition(iteration)
-
         # Every 1000 its we increase the levels of SH up to a maximum degree
         if iteration % 1000 == 0:
             gaussians.oneupSHdegree()
-
-        topology_due = (
-            opt.rr_qat and opt.rr_codec == "rrgs3" and rr_layout_ready
-            and opt.rr_reselect_interval > 0
-            and opt.rr_reselect_start_iter <= iteration <= opt.rr_reselect_end_iter
-            and (iteration - opt.rr_reselect_start_iter) % opt.rr_reselect_interval == 0
-        )
-        if topology_due:
-            topology_t0 = time.perf_counter()
-            entropy_assignment = iteration >= opt.rr_entropy_assignment_from_iter
-            before_losses = rr_proxy_view_losses(
-                scene.getTrainCameras(), entropy_assignment, update_index=True,
-                masks_enabled=(iteration >= opt.rr_mask_from_iter),
-            )
-            topology = gaussians.reselect_rr_v3_topology(
-                margin=opt.rr_reselect_margin,
-                rate_constrained=entropy_assignment,
-            )
-            after_losses = rr_proxy_view_losses(
-                scene.getTrainCameras(), entropy_assignment, update_index=True,
-                masks_enabled=(iteration >= opt.rr_mask_from_iter),
-            )
-            before_mean = float(np.mean(before_losses)) if before_losses else 0.0
-            after_mean = float(np.mean(after_losses)) if after_losses else before_mean
-            increases = [
-                after - before
-                for before, after in zip(before_losses, after_losses)
-            ]
-            max_increase = max(increases, default=0.0)
-            accepted = (
-                after_mean - before_mean <= opt.rr_reselect_mean_tolerance
-                and max_increase <= opt.rr_reselect_view_tolerance
-            )
-            if not accepted:
-                gaussians.rr_v3_qat.restore_topology(topology["snapshot"])
-            elapsed = time.perf_counter() - topology_t0
-            event = {
-                "iteration": iteration,
-                "leaf_swaps": topology["leaf_swaps"],
-                "root_swaps": topology["root_swaps"],
-                "rdo_improvement": f"{topology['rdo_improvement']:.6f}",
-                "mean_loss_before": f"{before_mean:.8f}",
-                "mean_loss_after": f"{after_mean:.8f}",
-                "max_loss_increase": f"{max_increase:.8f}",
-                "accepted": int(accepted),
-                "elapsed_seconds": f"{elapsed:.3f}",
-            }
-            topology_event_writer.writerow(event)
-            topology_event_csv.flush()
-            print(
-                "[ITER {}] RRGS3 topology: leaf_swaps={} root_swaps={} "
-                "RDO_gain={:.4f} accepted={} loss_delta={:.6f} elapsed={:.2f}s".format(
-                    iteration, topology["leaf_swaps"], topology["root_swaps"],
-                    topology["rdo_improvement"], accepted,
-                    after_mean - before_mean, elapsed,
-                ), flush=True,
-            )
 
         # Pick a random Camera
         if not viewpoint_stack:
@@ -642,52 +389,47 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         bg = torch.rand((3), device="cuda") if opt.random_background else background
 
-        rr_stage = rr_training_stage(iteration, opt) if opt.rr_qat else "disabled"
+        compression_stage = compression_training_stage(iteration, opt) if opt.compression_qat else "disabled"
+        if opt.compression_qat and gaussians.appearance_model is not None:
+            gaussians.appearance_model.apply_freeze_schedule(
+                iteration, opt.compression_freeze_codebooks_from_iter,
+                opt.compression_freeze_gates_from_iter,
+            )
         qat_active = (
-            opt.rr_qat and rr_layout_ready and iteration >= opt.rr_qat_from_iter
+            opt.compression_qat and compression_layout_ready and iteration >= opt.compression_qat_from_iter
         )
-        rate_active = qat_active and iteration >= opt.rr_rate_from_iter
-        qat_strength = rr_qat_strength(iteration, opt) if qat_active else 0.0
-        mask_active = (
-            qat_active and opt.rr_codec == "rrgs3"
-            and iteration >= opt.rr_mask_from_iter
+        rate_active = qat_active and iteration >= opt.compression_rate_from_iter
+        rate_model_update = (
+            rate_active
+            and (
+                (iteration - opt.compression_rate_from_iter)
+                % int(opt.compression_rate_update_interval)
+            ) == 0
         )
+        qat_strength = compression_qat_strength(iteration, opt) if qat_active else 0.0
         rate_bpg = torch.zeros((), device=gaussians._xyz.device)
         rate_weight = 0.0
-        vq_weight = 0.0
         effective_gaussians = gaussians._xyz.new_tensor(float(gaussians._xyz.shape[0]))
         sh_active_fraction = gaussians._xyz.new_tensor(1.0)
         active_leaf_groups = gaussians._xyz.new_zeros(())
         active_supergroups = gaussians._xyz.new_zeros(())
         group_pruned_gaussians = gaussians._xyz.new_zeros(())
         if qat_active:
-            if opt.rr_codec == "rrgs3":
-                rate_stats = gaussians.enable_rr_v3_qat(
-                    update_index=(iteration - opt.rr_qat_from_iter) % 10 == 0,
-                    rate_constrained=(
-                        iteration >= opt.rr_entropy_assignment_from_iter
-                    ),
-                    estimate_rate=True,
-                    quantization_strength=qat_strength,
-                    masks_enabled=mask_active,
-                )
-                effective_gaussians = rate_stats["effective_gaussians"]
-                sh_active_fraction = rate_stats["sh_active_fraction"]
-                active_leaf_groups = rate_stats["active_leaf_groups"]
-                active_supergroups = rate_stats["active_supergroups"]
-                group_pruned_gaussians = rate_stats["group_pruned_gaussians"]
-            elif opt.rr_codec == "paper":
-                rate_stats = gaussians.enable_rr_paper_qat(
-                    rr_qat_config, estimate_rate=rate_active
-                )
-            else:
-                rate_stats = gaussians.enable_rr_qat(
-                    rr_qat_config, estimate_rate=rate_active
-                )
+            rate_stats = gaussians.enable_compression_proxy(
+                compression_quantization_config, estimate_rate=rate_model_update,
+                quantization_strength=qat_strength,
+                update_index=(iteration - opt.compression_qat_from_iter) % 10 == 0,
+            )
             rate_bpg = rate_stats["bits_per_gaussian"]
-            rate_weight = rr_rate_weight(iteration, opt) if rate_active else 0.0
+            rate_weight = compression_rate_weight(iteration, opt) if rate_active else 0.0
+            # Lazy regularization: an entropy-gradient update every K
+            # iterations, scaled by K, preserves the expected rate weight.
+            rate_weight = (
+                rate_weight * float(opt.compression_rate_update_interval)
+                if rate_model_update else 0.0
+            )
             failed = _nonfinite_tensor_names(
-                [("qat_proxy." + name, value) for name, value in gaussians._rr_qat_proxy.items()]
+                [("qat_proxy." + name, value) for name, value in gaussians._compression_proxy.items()]
                 + ([
                     ("rate.bits", rate_stats["bits"]),
                     ("rate.bits_per_gaussian", rate_bpg),
@@ -695,9 +437,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             )
             if failed:
                 diagnostic = _write_nonfinite_diagnostic(
-                    dataset.model_path, iteration, rr_stage, failed
+                    dataset.model_path, iteration, compression_stage, failed
                 )
-                gaussians.clear_rr_qat_proxy()
+                gaussians.clear_compression_proxy()
                 raise FloatingPointError(
                     "non-finite QAT state; diagnostic written to {}".format(diagnostic)
                 )
@@ -720,22 +462,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
         photometric_loss = loss
         if qat_active:
-            if opt.rr_codec == "rrgs3":
-                vq_weight = opt.rr_vq_loss_weight * qat_strength
-                loss = loss + vq_weight * gaussians.rr_v3_losses["vq_loss"]
-                if rate_active:
-                    loss = loss + rate_weight * gaussians.rr_v3_losses["rate_loss"]
-                if mask_active:
-                    loss = (
-                        loss
-                        + opt.rr_gs_mask_lambda * gaussians.rr_v3_losses["gs_mask_loss"]
-                        + opt.rr_sh_mask_lambda * gaussians.rr_v3_losses["sh_mask_loss"]
-                        + opt.rr_group_mask_lambda * gaussians.rr_v3_losses["group_mask_loss"]
-                    )
-            elif rate_active:
+            if rate_active:
                 loss = loss + rate_weight * rate_bpg
-            if opt.rr_codec == "paper":
-                loss = loss + opt.rr_vq_loss_weight * gaussians.rr_paper_aux_loss
+            loss = loss + opt.appearance_vq_loss_weight * gaussians.appearance_aux_loss
 
         # Depth regularization
         Ll1depth_pure = 0.0
@@ -753,16 +482,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         failed = _nonfinite_tensor_names([
             ("render", image), ("l1", Ll1), ("loss", loss),
-            ("rr_paper_aux_loss", gaussians.rr_paper_aux_loss),
-        ] + [
-            ("rr_v3." + name, value)
-            for name, value in gaussians.rr_v3_losses.items()
+            ("appearance_aux_loss", gaussians.appearance_aux_loss),
         ])
         if failed:
             diagnostic = _write_nonfinite_diagnostic(
-                dataset.model_path, iteration, rr_stage, failed
+                dataset.model_path, iteration, compression_stage, failed
             )
-            gaussians.clear_rr_qat_proxy()
+            gaussians.clear_compression_proxy()
             raise FloatingPointError(
                 "non-finite forward state; diagnostic written to {}".format(diagnostic)
             )
@@ -771,7 +497,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         finally:
             # The proxy graph is valid for one render only; master parameters
             # receive its STE gradients and remain owned by the normal optimizer.
-            gaussians.clear_rr_qat_proxy()
+            gaussians.clear_compression_proxy()
         failed = _optimizer_nonfinite_gradients([
             ("gaussians", gaussians.optimizer),
             ("exposure", gaussians.exposure_optimizer),
@@ -780,7 +506,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             gaussians.optimizer.zero_grad(set_to_none=True)
             gaussians.exposure_optimizer.zero_grad(set_to_none=True)
             diagnostic = _write_nonfinite_diagnostic(
-                dataset.model_path, iteration, rr_stage, failed
+                dataset.model_path, iteration, compression_stage, failed
             )
             raise FloatingPointError(
                 "non-finite gradients; optimizer step skipped; diagnostic written to {}".format(
@@ -799,17 +525,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{7}f}", "Depth Loss": f"{ema_Ll1depth_for_log:.{7}f}"})
                 progress_bar.update(10)
             if iteration % 1000 == 0:
-                rr_suffix = ""
-                if qat_active and opt.rr_codec == "rrgs3":
-                    rr_suffix = " VQ: {:.6f} XYZ-RMSE: {:.6f} Q: {:.3f} masks={}".format(
-                        float(gaussians.rr_v3_losses["vq_loss"].detach().item()),
-                        float(gaussians.rr_v3_losses["xyz_world_rmse"].detach().item()),
-                        qat_strength, int(mask_active),
-                    )
                 print(
-                    "[ITER {}] Loss: {:.7f} Depth Loss: {:.7f} Rate: {:.3f} bpg lambda={:.3g}{}".format(
+                    "[ITER {}] Loss: {:.7f} Depth Loss: {:.7f} Rate: {:.3f} bpg lambda={:.3g}".format(
                         iteration, ema_loss_for_log, ema_Ll1depth_for_log,
-                        float(rate_bpg.detach().item()), rate_weight, rr_suffix,
+                        float(rate_bpg.detach().item()), rate_weight,
                     ),
                     flush=True,
                 )
@@ -824,87 +543,87 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    vcd_score = None
+                    multiview_error_score = None
                     densify_event_t0 = time.perf_counter()
-                    vcd_seconds = 0.0
+                    multiview_error_seconds = 0.0
                     regroup_seconds = 0.0
-                    sps_seconds = 0.0
+                    spatio_spectral_seconds = 0.0
                     policy_seconds = 0.0
                     regrouped = False
                     policy_mask = None
                     policy_stats = {}
-                    sps_scores = None
+                    spatio_spectral_scores = None
                     grads_for_policy = None
-                    three_axis_dump = None
+                    densification_dump = None
                     policy_event = (
-                        opt.three_axis_densify
-                        and iteration >= opt.three_axis_start_iter
-                        and iteration % opt.three_axis_interval == 0
+                        opt.multi_cue_densify
+                        and iteration >= opt.densification_start_iter
+                        and iteration % int(opt.densification_policy_interval) == 0
                     )
-                    vcd_t0 = time.perf_counter()
-                    if opt.three_axis_densify:
-                        vcd_score = compute_vcd_score(
+                    multiview_t0 = time.perf_counter()
+                    if policy_event:
+                        multiview_error_score = compute_multiview_error_score(
                             gaussians,
                             scene.getTrainCameras(),
                             pipe,
                             background,
-                            K=opt.vcd_k,
-                            tau=opt.vcd_tau,
+                            K=opt.multiview_error_views,
+                            tau=opt.multiview_error_threshold,
                             separate_sh=SPARSE_ADAM_AVAILABLE,
                             use_trained_exp=dataset.train_test_exp,
                         )
-                    vcd_seconds = time.perf_counter() - vcd_t0
+                    multiview_error_seconds = time.perf_counter() - multiview_t0
 
                     if (
-                        opt.three_axis_densify
-                        and iteration >= opt.three_axis_start_iter
-                        and iteration % opt.geometry_group_interval == 0
+                        opt.multi_cue_densify
+                        and iteration >= opt.densification_start_iter
+                        and iteration % opt.spatial_group_interval == 0
                     ):
                         regroup_t0 = time.perf_counter()
-                        info = gaussians.regroup_geometry(config=grouping_config)
+                        info = gaussians.update_spatial_groups(config=grouping_config)
                         regroup_seconds = time.perf_counter() - regroup_t0
                         regrouped = True
                         latest_geometry_stats = info
                         record_grouping_event(
-                            iteration, "three_axis_regroup", info, regroup_seconds
+                            iteration, "densification_regroup", info, regroup_seconds
                         )
 
                     if policy_event:
-                        if vcd_score is None:
-                            raise RuntimeError("three-axis densification requires VCD scores")
-                        grads_for_policy = densification_grads(gaussians)
-                        can_gate = has_active_geometry_groups(
-                            gaussians.geometry_group_id,
-                            gaussians.geometry_is_cluster,
+                        if multiview_error_score is None:
+                            raise RuntimeError("multi-cue densification requires VCD scores")
+                        grads_for_policy = densification_gradients(gaussians)
+                        can_gate = has_active_spatial_groups(
+                            gaussians.spatial_group_id,
+                            gaussians.spatial_is_cluster,
                             grads_for_policy,
-                            vcd_score,
+                            multiview_error_score,
                             opt.densify_grad_threshold,
-                            opt.vcd_tau_d,
+                            opt.multiview_error_score_threshold,
                             opt.min_samples,
                         )
                         if can_gate:
-                            sps_t0 = time.perf_counter()
-                            sps_scores, sps_stats = densify_sps_computer.compute(
+                            spatio_spectral_t0 = time.perf_counter()
+                            spatio_spectral_scores, spatio_spectral_stats = densify_spatio_spectral_computer.compute(
                                 gaussians, scene.getTrainCameras(), render, pipe, background,
                                 separate_sh=SPARSE_ADAM_AVAILABLE,
                                 use_trained_exp=dataset.train_test_exp,
                             )
-                            sps_seconds = time.perf_counter() - sps_t0
+                            spatio_spectral_seconds = time.perf_counter() - spatio_spectral_t0
                             policy_t0 = time.perf_counter()
-                            decision = build_three_axis_decision(
-                                gaussians.geometry_group_id,
-                                gaussians.geometry_is_cluster,
+                            decision = build_densification_decision(
+                                gaussians.spatial_group_id,
+                                gaussians.spatial_is_cluster,
                                 grads_for_policy,
-                                vcd_score,
-                                sps_scores,
+                                multiview_error_score,
+                                spatio_spectral_scores,
                                 opt.densify_grad_threshold,
-                                opt.vcd_tau_d,
-                                three_axis_config,
+                                opt.multiview_error_score_threshold,
+                                densification_config,
                             )
                             policy_seconds = time.perf_counter() - policy_t0
                             policy_mask = decision.policy_mask
                             policy_stats = decision.stats
-                            policy_stats["sps_views"] = sps_stats["gradient_views"]
+                            policy_stats["spatio_spectral_views"] = spatio_spectral_stats["gradient_views"]
                         else:
                             policy_stats = {
                                 "n_active": int((
@@ -912,14 +631,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                         grads_for_policy.reshape(grads_for_policy.shape[0], -1),
                                         dim=1,
                                     ) >= opt.densify_grad_threshold
-                                ).logical_and(vcd_score.reshape(-1) > opt.vcd_tau_d).sum().item()),
+                                ).logical_and(multiview_error_score.reshape(-1) > opt.multiview_error_score_threshold).sum().item()),
                                 "n_candidate_groups": 0,
-                                "n_low_sps_groups": 0,
+                                "n_low_spatio_spectral_groups": 0,
                                 "n_budget_eligible_before": 0,
                                 "n_budget_eligible_after": 0,
                                 "n_budget_suppressed": 0,
-                                "sps_low_threshold": "",
-                                "sps_views": 0,
+                                "spatio_spectral_low_threshold": "",
+                                "spatio_spectral_views": 0,
                             }
                         if regrouped:
                             active_dump = (
@@ -927,27 +646,27 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                     grads_for_policy.reshape(grads_for_policy.shape[0], -1),
                                     dim=1,
                                 ) >= opt.densify_grad_threshold
-                            ) & (vcd_score.reshape(-1) > opt.vcd_tau_d)
+                            ) & (multiview_error_score.reshape(-1) > opt.multiview_error_score_threshold)
                             dump_policy = policy_mask
                             if dump_policy is None:
                                 dump_policy = torch.ones_like(active_dump)
-                            dump_sps = sps_scores
-                            if dump_sps is None:
-                                dump_sps = torch.empty(0, device=vcd_score.device)
-                            three_axis_dump = {
+                            spatio_spectral_dump = spatio_spectral_scores
+                            if spatio_spectral_dump is None:
+                                spatio_spectral_dump = torch.empty(0, device=multiview_error_score.device)
+                            densification_dump = {
                                 "xyz": gaussians.get_xyz.detach().float().cpu().numpy(),
-                                "geometry_group_id": gaussians.geometry_group_id.detach().cpu().numpy(),
-                                "geometry_is_cluster": gaussians.geometry_is_cluster.detach().cpu().numpy(),
-                                "vcd": vcd_score.detach().float().cpu().numpy(),
-                                "sps": dump_sps.detach().float().cpu().numpy(),
+                                "spatial_group_id": gaussians.spatial_group_id.detach().cpu().numpy(),
+                                "spatial_is_cluster": gaussians.spatial_is_cluster.detach().cpu().numpy(),
+                                "multiview_error": multiview_error_score.detach().float().cpu().numpy(),
+                                "spatio_spectral_importance": spatio_spectral_dump.detach().float().cpu().numpy(),
                                 "active": active_dump.detach().cpu().numpy(),
                                 "policy_mask": dump_policy.detach().cpu().numpy(),
                             }
                     densify_stats = gaussians.densify_and_prune(
                         opt.densify_grad_threshold, 0.005, scene.cameras_extent,
                         size_threshold, radii,
-                        vcd_score=vcd_score,
-                        vcd_tau_d=opt.vcd_tau_d,
+                        multiview_error_score=multiview_error_score,
+                        multiview_error_score_threshold=opt.multiview_error_score_threshold,
                         policy_mask=policy_mask,
                     )
                     densify_msg = (
@@ -960,10 +679,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                             f"max={densify_stats['s_d_max']:.4f}"
                         )
                     print(densify_msg, flush=True)
-                    if policy_event and three_axis_writer is not None:
+                    if policy_event and densification_writer is not None:
                         event_row = {
                             "iteration": iteration,
-                            "n_gaussians": int(vcd_score.shape[0]),
+                            "n_gaussians": int(multiview_error_score.shape[0]),
                             "regrouped": int(regrouped),
                             "n_dbscan_clusters": latest_geometry_stats.get("n_dbscan_clusters", 0),
                             "n_geometry_groups": latest_geometry_stats.get("n_geometry_groups", 0),
@@ -972,24 +691,24 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                             "n_clone": densify_stats["n_clone"],
                             "n_split": densify_stats["n_split"],
                             "n_selected": densify_stats["n_selected"],
-                            "vcd_seconds": f"{vcd_seconds:.6f}",
+                            "multiview_error_seconds": f"{multiview_error_seconds:.6f}",
                             "regroup_seconds": f"{regroup_seconds:.6f}",
-                            "sps_seconds": f"{sps_seconds:.6f}",
+                            "spatio_spectral_seconds": f"{spatio_spectral_seconds:.6f}",
                             "policy_seconds": f"{policy_seconds:.6f}",
                             "total_seconds": f"{time.perf_counter() - densify_event_t0:.6f}",
                             **policy_stats,
                         }
-                        three_axis_writer.writerow({
-                            field: event_row.get(field, "") for field in three_axis_fields
+                        densification_writer.writerow({
+                            field: event_row.get(field, "") for field in densification_fields
                         })
-                        three_axis_csv.flush()
-                        if three_axis_dump is not None:
-                            os.makedirs(three_axis_dump_dir, exist_ok=True)
+                        densification_csv.flush()
+                        if densification_dump is not None:
+                            os.makedirs(densification_dump_dir, exist_ok=True)
                             np.savez_compressed(
                                 os.path.join(
-                                    three_axis_dump_dir, f"iteration_{iteration}.npz"
+                                    densification_dump_dir, f"iteration_{iteration}.npz"
                                 ),
-                                **three_axis_dump,
+                                **densification_dump,
                             )
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
@@ -1006,71 +725,45 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     gaussians.optimizer.step()
                     gaussians.optimizer.zero_grad(set_to_none = True)
 
-            if (
-                opt.rr_qat and opt.rr_codec == "rrgs3"
-                and gaussians.rr_v3_qat is not None
-                and iteration % opt.rr_reactivate_codeword_period == 0
-                and iteration < opt.rr_entropy_assignment_from_iter
-            ):
-                reactivated = gaussians.rr_v3_qat.reactivate_codewords(1e-5)
-                print(
-                    "[ITER {}] RRGS3 codeword reactivation: {}".format(
-                        iteration, sum(reactivated.values())
-                    ), flush=True,
-                )
-
-            if opt.three_axis_densify and iteration == opt.densify_until_iter:
+            if opt.multi_cue_densify and iteration == opt.densify_until_iter:
                 group_start = time.perf_counter()
-                info = gaussians.regroup_geometry(config=grouping_config)
-                if opt.rr_qat:
-                    rr_info = gaussians.build_rr_layout(
-                        opt.rr_codec_group_min_size,
-                        opt.rr_codec_group_max_size,
+                info = gaussians.update_spatial_groups(config=grouping_config)
+                if opt.compression_qat:
+                    compression_layout_info = gaussians.build_compression_layout(
+                        opt.compression_group_min_size,
+                        opt.compression_group_max_size,
                     )
-                    rr_layout_ready = True
-                    if opt.rr_codec == "paper":
-                        paper_info = gaussians.initialize_rr_paper_qat(
-                            opt.rr_preset, opt.rr_vq_codebook_size,
-                            opt.rr_rate_sample_size,
-                        )
-                        gaussians.attach_rr_paper_optimizer(opt.rr_context_lr)
-                        print(
-                            "[ITER {}] Paper QAT: roots={} representatives={} SH-rank={} RVQ-stages={}".format(
-                                iteration, paper_info["n_roots"],
-                                paper_info["n_representatives"], paper_info["sh_rank"],
-                                paper_info["rvq_stages"],
-                            ),
-                            flush=True,
-                        )
-                    elif opt.rr_codec == "rrgs3":
-                        torch.cuda.empty_cache()
-                        v3_info = gaussians.initialize_rr_v3_qat(rr_qat_config)
-                        gaussians.attach_rr_v3_optimizer(opt)
-                        print(
-                            "[ITER {}] RRGS3 ECVQ: roots={} representatives={} "
-                            "members={} quantizers={}".format(
-                                iteration, v3_info["n_roots"],
-                                v3_info["n_representatives"], v3_info["n_members"],
-                                v3_info["n_quantizers"],
-                            ), flush=True,
-                        )
+                    compression_layout_ready = True
+                    appearance_info = gaussians.initialize_causal_sh_residuals(
+                        opt.appearance_vq_codebook_size,
+                        opt.compression_rate_sample_size,
+                    )
+                    gaussians.attach_appearance_optimizer(opt.appearance_context_lr)
                     print(
-                        "[ITER {}] Frozen RR layout: groups={} representatives={}".format(
-                            iteration, rr_info["n_groups"], rr_info["n_representatives"]
+                        "[ITER {}] Causal compression: roots={} representatives={} SH-rank={} RVQ-stages={}".format(
+                            iteration, appearance_info["n_roots"],
+                            appearance_info["n_representatives"], appearance_info["sh_rank"],
+                            appearance_info["rvq_stages"],
+                        ),
+                        flush=True,
+                    )
+                    print(
+                        "[ITER {}] Frozen compression layout: groups={} representatives={}".format(
+                            iteration, compression_layout_info["n_groups"], compression_layout_info["n_representatives"]
                         ),
                         flush=True,
                     )
                 group_elapsed = time.perf_counter() - group_start
                 latest_geometry_stats = info
                 record_grouping_event(
-                    iteration, "three_axis_final_regroup", info, group_elapsed
+                    iteration, "densification_final_regroup", info, group_elapsed
                 )
 
             # Save and evaluate after structural updates.
             # The last in-loop test would still be the STE proxy; official
-            # --rr_qat numbers come from the decoded bitstream after training.
+            # --compression_qat numbers come from the decoded bitstream after training.
             skip_final_proxy_report = (
-                opt.rr_qat
+                opt.compression_qat
                 and iteration == opt.iterations
                 and not getattr(opt, "skip_codec", False)
             )
@@ -1078,20 +771,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 qat_active and iteration in testing_iterations and not skip_final_proxy_report
             )
             if report_with_qat:
-                if opt.rr_codec == "rrgs3":
-                    gaussians.enable_rr_v3_qat(
-                        update_index=True,
-                        rate_constrained=(iteration >= opt.rr_entropy_assignment_from_iter),
-                        estimate_rate=False,
-                        quantization_strength=qat_strength,
-                        masks_enabled=mask_active,
-                    )
-                elif opt.rr_codec == "paper":
-                    gaussians.enable_rr_paper_qat(
-                        rr_qat_config, estimate_rate=False
-                    )
-                else:
-                    gaussians.enable_rr_qat(rr_qat_config, estimate_rate=False)
+                gaussians.enable_compression_proxy(
+                    compression_quantization_config, estimate_rate=False
+                )
             try:
                 if skip_final_proxy_report:
                     print(
@@ -1104,14 +786,53 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
             finally:
                 if report_with_qat:
-                    gaussians.clear_rr_qat_proxy()
-            if iteration in saving_iterations:
+                    gaussians.clear_compression_proxy()
+            if iteration in saving_iterations or iteration in codec_probe_iterations:
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
-                if opt.rr_qat and opt.rr_codec == "paper":
-                    gaussians.save_rr_paper_state(scene.model_path)
-                elif opt.rr_qat and opt.rr_codec == "rrgs3":
-                    gaussians.save_rr_v3_state(scene.model_path)
+                if opt.compression_qat:
+                    gaussians.save_compression_state(scene.model_path)
+
+            if iteration in codec_probe_iterations:
+                if not opt.compression_qat:
+                    raise ValueError(
+                        "in-training codec probes require compression QAT"
+                    )
+                from compress import encode_model
+                probe_path = os.path.join(
+                    scene.model_path, "bitstreams",
+                    "probe_{:06d}.crgs".format(iteration),
+                )
+                print(
+                    "[ITER {}] Writing real CRGS1 rate probe to {}".format(
+                        iteration, probe_path
+                    ), flush=True,
+                )
+                probe = encode_model(
+                    scene.model_path, probe_path, iteration=iteration,
+                )
+                probe_summary = {
+                    "iteration": int(iteration),
+                    "bitstream_path": probe_path,
+                    "bitstream_bytes": int(probe["bitstream_bytes"]),
+                    "bits_per_gaussian": float(probe["bits_per_gaussian"]),
+                    "n_gaussians": int(probe["n_gaussians"]),
+                    "geometry_model": probe.get("geometry_model"),
+                    "appearance_model": probe.get("appearance_model"),
+                    "component_bytes": probe.get("component_bytes", {}),
+                }
+                probe_json = os.path.join(
+                    scene.model_path, "bitstreams",
+                    "probe_{:06d}.json".format(iteration),
+                )
+                with open(probe_json, "w", encoding="utf-8") as handle:
+                    json.dump(probe_summary, handle, indent=2, sort_keys=True)
+                print(
+                    "[ITER {}] Real rate probe: {} bytes ({:.3f} MiB)".format(
+                        iteration, probe_summary["bitstream_bytes"],
+                        probe_summary["bitstream_bytes"] / (1024.0 * 1024.0),
+                    ), flush=True,
+                )
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
@@ -1119,58 +840,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     gaussians, scene.model_path, iteration, opt
                 )
             psnr_val = psnr(image, gt_image).mean().item()
-            if qat_active and opt.rr_codec == "rrgs3":
-                v3_losses = gaussians.rr_v3_losses
-                stream_losses = v3_losses.get("vq_stream_losses", {})
-                diagnostic_row = {
-                    "iteration": iteration,
-                    "stage": rr_stage,
-                    "quantization_strength": f"{qat_strength:.8f}",
-                    "mask_active": int(mask_active),
-                    "photometric_loss": f"{float(photometric_loss.detach().item()):.8f}",
-                    "vq_loss": f"{float(v3_losses['vq_loss'].detach().item()):.8f}",
-                    "vq_weight": f"{vq_weight:.8g}",
-                    "rate_loss": f"{float(v3_losses['rate_loss'].detach().item()):.8f}",
-                    "rate_weight": f"{rate_weight:.8g}",
-                    "gs_mask_loss": f"{float(v3_losses['gs_mask_loss'].detach().item()):.8f}",
-                    "sh_mask_loss": f"{float(v3_losses['sh_mask_loss'].detach().item()):.8f}",
-                    "group_mask_loss": f"{float(v3_losses['group_mask_loss'].detach().item()):.8f}",
-                    "xyz_world_rmse": f"{float(v3_losses['xyz_world_rmse'].detach().item()):.8f}",
-                    "rate_bpg": f"{float(rate_bpg.detach().item()):.6f}",
-                    "effective_gaussians": f"{float(effective_gaussians.item()):.3f}",
-                    "sh_active_fraction": f"{float(sh_active_fraction.item()):.6f}",
-                }
-                for name in rr_v3_stream_names:
-                    value = stream_losses.get(name)
-                    diagnostic_row["vq_" + name] = (
-                        f"{float(value.detach().item()):.8f}"
-                        if value is not None else ""
-                    )
-                rr_qat_diag_writer.writerow(diagnostic_row)
-                if iteration % 100 == 0:
-                    rr_qat_diag_csv.flush()
-                if tb_writer:
-                    tb_writer.add_scalar(
-                        "rr_qat/vq_loss", v3_losses["vq_loss"].item(), iteration
-                    )
-                    tb_writer.add_scalar(
-                        "rr_qat/rate_loss", v3_losses["rate_loss"].item(), iteration
-                    )
-                    tb_writer.add_scalar(
-                        "rr_qat/xyz_world_rmse",
-                        v3_losses["xyz_world_rmse"].item(), iteration,
-                    )
-                    tb_writer.add_scalar(
-                        "rr_qat/quantization_strength", qat_strength, iteration
-                    )
-                    tb_writer.add_scalar(
-                        "rr_qat/effective_gaussians",
-                        effective_gaussians.item(), iteration,
-                    )
-                    for name, value in stream_losses.items():
-                        tb_writer.add_scalar(
-                            "rr_qat/vq_stream/" + name, value.item(), iteration
-                        )
             log_writer.writerow({
                 "iteration": iteration,
                 "loss": f"{loss.item():.8f}",
@@ -1182,7 +851,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 "active_leaf_groups": f"{float(active_leaf_groups.item()):.3f}",
                 "active_supergroups": f"{float(active_supergroups.item()):.3f}",
                 "group_pruned_gaussians": f"{float(group_pruned_gaussians.item()):.3f}",
-                "rr_stage": rr_stage,
+                "compression_stage": compression_stage,
                 "rate_bpg": f"{float(rate_bpg.detach().item()):.6f}" if rate_active else "",
                 "rate_lambda": f"{rate_weight:.8g}" if rate_active else "",
             })
@@ -1190,14 +859,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 log_csv.flush()
     log_csv.close()
     group_event_csv.close()
-    if three_axis_csv is not None:
-        three_axis_csv.close()
-    if topology_event_csv is not None:
-        topology_event_csv.close()
-    if rr_qat_diag_csv is not None:
-        rr_qat_diag_csv.close()
-    if opt.rr_qat and not getattr(opt, "skip_codec", False):
-        run_rr_codec_eval(dataset, opt, pipe, scene, gaussians, background)
+    if densification_csv is not None:
+        densification_csv.close()
+    if opt.compression_qat and not getattr(opt, "skip_codec", False):
+        evaluate_compressed_scene(dataset, opt, pipe, scene, gaussians, background)
 
 def _read_decoded_metrics(model_path, iteration):
     results_path = os.path.join(model_path, "results.json")
@@ -1239,13 +904,12 @@ def _measure_hac_test_fps(views, gaussians, pipe, background, train_test_exp, se
     return fps
 
 
-def run_rr_codec_eval(dataset, opt, pipe, scene, gaussians, background):
-    from compress import encode_model, write_codec_eval
+def evaluate_compressed_scene(dataset, opt, pipe, scene, gaussians, background):
+    from compress import encode_model, write_compression_eval
     from metrics import evaluate
     from render import render_set
-    from utils.rr_codec import decompress_to_ply, restore_side_information
-    from utils.rr_paper_codec import MAGIC_V2, decompress_to_ply_v2
-    from utils.rr_v3_codec import MAGIC_V3, decompress_to_ply_v3
+    from compression.scene_io import restore_side_information
+    from compression.scene_codec import MAGIC, decode_scene
 
     iteration = opt.iterations
     model_path = scene.model_path
@@ -1255,39 +919,29 @@ def run_rr_codec_eval(dataset, opt, pipe, scene, gaussians, background):
         print("\n[CODEC] Rendering final QAT proxy for parity check", flush=True)
         torch.cuda.empty_cache()
         with torch.no_grad():
-            if opt.rr_codec == "rrgs3":
-                gaussians.enable_rr_v3_qat(
-                    update_index=True, rate_constrained=True,
-                    estimate_rate=False,
-                )
-            elif opt.rr_codec == "paper":
-                settings = PaperCodecConfig.for_preset(opt.rr_preset).values
-                gaussians.enable_rr_paper_qat(
-                    RRQATConfig(
-                        xyz_absolute_bits=settings["xyz_bits"],
-                        xyz_residual_step=settings["xyz_residual_step"],
-                        scale_step=settings["scale_step"],
-                        rotation_step=settings["rotation_step"],
-                        opacity_step=settings["opacity_step"],
-                        feature_step=settings["dc_step"],
-                        header_bytes=opt.rr_rate_header_bytes,
-                        rate_sample_size=opt.rr_rate_sample_size,
-                    ),
-                    estimate_rate=False,
-                )
-            else:
-                gaussians.enable_rr_qat(
-                    RRQATConfig.from_args(opt), estimate_rate=False
-                )
+            settings = SceneCodecConfig().values
+            gaussians.enable_compression_proxy(
+                QuantizationConfig(
+                    xyz_absolute_bits=settings["xyz_bits"],
+                    xyz_residual_step=settings["xyz_residual_step"],
+                    scale_step=settings["scale_step"],
+                    rotation_step=settings["rotation_step"],
+                    opacity_step=settings["opacity_step"],
+                    feature_step=settings["dc_step"],
+                    header_bytes=opt.compression_rate_header_bytes,
+                    rate_sample_size=opt.compression_rate_sample_size,
+                ),
+                estimate_rate=False,
+            )
             render_set(
                 model_path, "test", iteration, test_cameras, gaussians, pipe,
                 background, dataset.train_test_exp, SPARSE_ADAM_AVAILABLE,
             )
-        gaussians.clear_rr_qat_proxy()
+        gaussians.clear_compression_proxy()
         evaluate([model_path])
         proxy_metrics = _read_decoded_metrics(model_path, iteration)
         with open(
-            os.path.join(model_path, "rr_proxy_metrics.json"), "w", encoding="utf-8"
+            os.path.join(model_path, "compression_proxy_metrics.json"), "w", encoding="utf-8"
         ) as handle:
             json.dump(proxy_metrics, handle, indent=2, sort_keys=True)
 
@@ -1297,22 +951,14 @@ def run_rr_codec_eval(dataset, opt, pipe, scene, gaussians, background):
     if not os.path.isfile(ply_path):
         print("\n[ITER {}] Saving Gaussians".format(iteration), flush=True)
         scene.save(iteration)
-    if opt.rr_codec == "paper" and gaussians.rr_paper_qat is not None:
-        if not os.path.isfile(os.path.join(model_path, "rr_paper_state.pt")):
-            gaussians.save_rr_paper_state(model_path)
-    elif opt.rr_codec == "rrgs3" and gaussians.rr_v3_qat is not None:
-        gaussians.save_rr_v3_state(model_path)
+    if gaussians.appearance_model is not None:
+        if not os.path.isfile(os.path.join(model_path, "compression_state.pt")):
+            gaussians.save_compression_state(model_path)
 
-    bitstream_path = os.path.join(model_path, "bitstreams", "model.rrgs")
-    codec_format = {
-        "rrgs3": "rrgs3", "paper": "rrgs2", "legacy": "rrgs1"
-    }[opt.rr_codec]
-    print("\n[CODEC] Encoding {} to {}".format(codec_format, bitstream_path), flush=True)
+    bitstream_path = os.path.join(model_path, "bitstreams", "scene.crgs")
+    print("\n[CODEC] Encoding CRGS1 to {}".format(bitstream_path), flush=True)
     encode_result = encode_model(
-        model_path, bitstream_path,
-        codec_format=codec_format,
-        preset=opt.rr_preset,
-        iteration=iteration,
+        model_path, bitstream_path, iteration=iteration,
     )
 
     decoded_root = os.path.join(model_path, "decoded")
@@ -1321,22 +967,19 @@ def run_rr_codec_eval(dataset, opt, pipe, scene, gaussians, background):
     )
     print("[CODEC] Decoding to {}".format(decoded_ply), flush=True)
     with open(bitstream_path, "rb") as handle:
-        magic = handle.read(len(MAGIC_V2))
-    if magic == MAGIC_V3:
-        decode_header = decompress_to_ply_v3(bitstream_path, decoded_ply)
-    elif magic == MAGIC_V2:
-        decode_header = decompress_to_ply_v2(bitstream_path, decoded_ply)
-    else:
-        decode_header = decompress_to_ply(bitstream_path, decoded_ply)
+        magic = handle.read(len(MAGIC))
+    if magic != MAGIC:
+        raise ValueError("final codec produced a non-CRGS1 bitstream")
+    decode_header = decode_scene(bitstream_path, decoded_ply)
     restore_side_information(decode_header, decoded_root)
 
-    gaussians.clear_rr_qat_proxy()
-    gaussians.rr_paper_qat = None
-    gaussians.rr_v3_qat = None
+    gaussians.clear_compression_proxy()
+    gaussians.appearance_model = None
     gaussians.load_ply(decoded_ply, use_train_test_exp=dataset.train_test_exp)
 
     metrics = {}
     if test_cameras:
+        metrics["test_views"] = int(len(test_cameras))
         print("[CODEC] Measuring decoded test FPS (HAC protocol)", flush=True)
         torch.cuda.empty_cache()
         fps = _measure_hac_test_fps(
@@ -1355,7 +998,7 @@ def run_rr_codec_eval(dataset, opt, pipe, scene, gaussians, background):
         evaluate([model_path])
         metrics.update(_read_decoded_metrics(model_path, iteration))
 
-    summary = write_codec_eval(
+    summary = write_compression_eval(
         model_path, encode_result, bitstream_path, metrics=metrics
     )
     if proxy_metrics:
@@ -1365,14 +1008,15 @@ def run_rr_codec_eval(dataset, opt, pipe, scene, gaussians, background):
                 float(proxy_metrics["PSNR"]) - float(metrics["PSNR"])
             )
         with open(
-            os.path.join(model_path, "codec_eval.json"), "w", encoding="utf-8"
+            os.path.join(model_path, "compression_eval.json"), "w", encoding="utf-8"
         ) as handle:
             json.dump(summary, handle, indent=2, sort_keys=True)
     print(
-        "[CODEC EVAL] bitstream_bytes={} MB={:.6f} bpg={:.4f} n_gaussians={} n_pruned={} preset={} qat_state_used={}".format(
+        "[COMPRESSION EVAL] bitstream_bytes={} MB={:.6f} bpg={:.4f} n_gaussians={} n_pruned={} geometry={} appearance={}".format(
             summary["bitstream_bytes"], summary["bitstream_mb"],
             summary["bits_per_gaussian"], summary["n_gaussians"],
-            summary["n_pruned"], summary.get("preset"), summary["qat_state_used"],
+            summary["n_pruned"], summary["geometry_model"],
+            summary["appearance_model"],
         ),
         flush=True,
     )

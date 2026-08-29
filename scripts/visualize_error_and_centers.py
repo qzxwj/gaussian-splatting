@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Paper figure: GT, per-pixel L1 error, and Gaussian centers.
+"""Paper figure: rendered view, per-pixel L1 error, and Gaussian centers.
 
-One column per method. Top row is the shared ground-truth image.
+One column per method. Top row is the method's rendered image.
 Loads a single COLMAP camera via loadCam; does not construct Scene.
 Non-ply methods can be passed with --precomputed dir:label.
 """
@@ -299,7 +299,7 @@ def draw_figure(gt, image_name, methods, vmax, out_stem):
         ax_g = fig.add_subplot(gs[0, j])
         ax_e = fig.add_subplot(gs[1, j])
         ax_c = fig.add_subplot(gs[2, j])
-        _show_aligned(ax_g, gt)
+        _show_aligned(ax_g, res["rendered"])
         im = _show_aligned(ax_e, res["error"], cmap="magma", vmin=0.0, vmax=vmax)
         _show_aligned(ax_c, res["centers"], cmap="gray", vmin=0.0, vmax=1.0)
         ax_g.set_title(title, fontweight="bold", pad=8, fontsize=11 if n >= 3 else 12)

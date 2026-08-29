@@ -7,7 +7,9 @@ Usage:
         --window 500 --out eval/loss_smooth.png
 
 Each --csv entry is "path:name:color" with optional ":maxiter" to clip that
-series to iteration <= maxiter (e.g. structure stage before QAT / ECVQ).
+series to iteration <= maxiter (e.g. structure stage before QAT / ECVQ),
+and an optional trailing linestyle (solid, dashed, dashdot, dotted, or
+matplotlib codes -, --, -., :).
 For every series the raw loss is drawn as a thin semi-transparent line and a
 centered moving-average as a bold line.
 """
@@ -87,7 +89,7 @@ def finalize_figure(fig, out_path, formats=None, dpi=300, close=True, pad=1.0):
     saved = []
     for fmt in formats:
         dest = out_path.with_suffix(f".{fmt}")
-        fig.savefig(dest, dpi=dpi, bbox_inches="tight", pad_inches=0.05)
+        fig.savefig(dest, dpi=dpi, bbox_inches="tight", pad_inches=0.08)
         saved.append(dest)
         print("saved", dest)
     if close:
@@ -143,25 +145,40 @@ def read_csv(path, max_iter=None):
     return np.array(it), np.array(loss), np.array(l1), np.array(n), np.array(psnr)
 
 
-def parse_entry(s):
-    """Parse path:name[:color[:maxiter]]. Color and maxiter are optional.
+_LINESTYLES = {"solid", "dashed", "dashdot", "dotted", "-", "--", "-.", ":"}
 
-    maxiter, if present, is a trailing integer (iteration inclusive upper bound).
-    rsplit is used so absolute Unix paths keep their colons.
+
+def parse_entry(s):
+    """Parse path:name[:color[:maxiter[:linestyle]]].
+
+    Color, maxiter, and linestyle are optional. maxiter is a trailing integer
+    (iteration inclusive upper bound). rsplit is used so absolute Unix paths
+    keep their colons.
     """
     max_iter = None
+    linestyle = "solid"
     rest = s
-    tail = s.rsplit(":", 1)
+    tail = rest.rsplit(":", 1)
+    if len(tail) == 2 and tail[1] in _LINESTYLES:
+        linestyle = "--" if tail[1] == "dashed" else (
+            "-." if tail[1] == "dashdot" else (
+                ":" if tail[1] == "dotted" else (
+                    "-" if tail[1] == "solid" else tail[1]
+                )
+            )
+        )
+        rest = tail[0]
+    tail = rest.rsplit(":", 1)
     if len(tail) == 2 and tail[1].isdigit():
         max_iter = int(tail[1])
         rest = tail[0]
     if rest.count(":") >= 2:
         path, name, color = rest.rsplit(":", 2)
-        return path, name, color, max_iter
+        return path, name, color, max_iter, linestyle
     if ":" in rest:
         path, name = rest.rsplit(":", 1)
-        return path, name, None, max_iter
-    return rest, "series", None, max_iter
+        return path, name, None, max_iter, linestyle
+    return rest, "series", None, max_iter, linestyle
 
 
 def main():
@@ -179,7 +196,7 @@ def main():
     ax_loss, ax_n, ax_psnr = axes
     any_psnr = False
     for i, entry in enumerate(args.csv):
-        path, name, color, max_iter = parse_entry(entry)
+        path, name, color, max_iter, linestyle = parse_entry(entry)
         if color is None:
             color = DEFAULT_COLORS[i % len(DEFAULT_COLORS)]
         it, loss, l1_loss, n, psnr = read_csv(path, max_iter=max_iter)
@@ -188,20 +205,20 @@ def main():
 
         has_loss = not np.all(np.isnan(loss))
         if has_loss:
-            ax_loss.plot(it, loss, color=color, alpha=0.25, lw=0.6)
+            ax_loss.plot(it, loss, color=color, alpha=0.25, lw=0.6, linestyle=linestyle)
             y_loss = smooth(loss, args.window) if len(it) >= args.window else loss
-            ax_loss.plot(it, y_loss, color=color, lw=2.0, label=name)
+            ax_loss.plot(it, y_loss, color=color, lw=2.0, label=name, linestyle=linestyle)
 
-        n_kw = dict(color=color, lw=1.5, label=name)
+        n_kw = dict(color=color, lw=1.5, label=name, linestyle=linestyle)
         if len(it) <= 8:
             n_kw.update(marker="o", ms=5)
         ax_n.plot(it, n, **n_kw)
 
         if not np.all(np.isnan(psnr)):
             any_psnr = True
-            ax_psnr.plot(it, psnr, color=color, alpha=0.25, lw=0.6)
+            ax_psnr.plot(it, psnr, color=color, alpha=0.25, lw=0.6, linestyle=linestyle)
             y_psnr = smooth(psnr, args.window) if len(it) >= args.window else psnr
-            ax_psnr.plot(it, y_psnr, color=color, lw=2.0, label=name)
+            ax_psnr.plot(it, y_psnr, color=color, lw=2.0, label=name, linestyle=linestyle)
 
     ax_loss.set_xlabel("iteration")
     ax_loss.set_ylabel("loss")

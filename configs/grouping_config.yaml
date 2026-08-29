@@ -1,4 +1,4 @@
-# Full-cloud multi-criteria DBSCAN used by three-axis densification.
+# Full-cloud multi-criteria DBSCAN used by multi-cue densification.
 
 dbscan:
   eps_s_mode: knn_median

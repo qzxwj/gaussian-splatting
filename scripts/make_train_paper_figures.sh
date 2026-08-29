@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Rebuild T&T train paper figures: error_centers_train.png, tandt_baseline.png,
-# and tandt_baseline_improve2.png (baseline + improve1 + structure-stage improve2).
-# Column / series order: baseline, improvev1, LocoGS, RDO-Gaussian.
-# LocoGS / RDO-Gaussian panels use high-rate checkpoints (hash_size=19, rate0).
+# tandt_baseline_improve1.png, and tandt_baseline_improve2.png.
+# error_centers column order: baseline, +multi_cue_densify, +multi_cue_densify+causal residual compression.
 set -euo pipefail
 
 ROOT="/home/lsh/Data/xwj"
@@ -14,11 +13,14 @@ PY_LOCOGS="/home/lsh/Documents/miniconda3/envs/locogs/bin/python"
 PY_RDO="/home/lsh/Documents/miniconda3/envs/rdo_gaussian/bin/python"
 
 BASELINE_MODEL="${ROOT}/gaussian-splatting/outputs/tandt/train_seed0"
-IMPROVEV1_MODEL="${CS}/outputs/tandt_train_three_axis_gpu0_20260827_093232"
-# Structure stage (iter <= 15000) of the GPU7 three-axis run. Do not plot the
+IMPROVEV1_MODEL="${CS}/outputs/tandt_train_densification_gpu7_20260828_155809"
+FINAL_MODEL="${CS}/outputs/tandt_train_rrgs2_v3_causal_gpu1_20260829_080710"
+# 12:00 train scene run; plotted as +three_axis_densify+RRGS2 on improve1.
+CRGS1_TRAIN_MODEL="${CS}/outputs/tandt_train_causal_residual_gpu6_20260829_120023"
+# Structure stage (iter <= 15000) of the GPU7 multi-cue run. Do not plot the
 # post-15000 ECVQ loss: it is a different objective (~1e3) and would collapse
 # the loss axis of the baseline / improve1 comparison.
-IMPROVE2_MODEL="${CS}/outputs/tandt_train_three_axis_gpu7_20260827_201312"
+IMPROVE2_MODEL="${CS}/outputs/tandt_train_densification_gpu7_20260828_001107"
 # High-rate paper figures. Do not point at output_small/train_curves (LocoGS-Small)
 # or output/tandt/train/rate5_curves (low-rate). Do not write into those model dirs.
 LOCOGS_MODEL="${LOCOGS}/output/train_curves"
@@ -30,6 +32,7 @@ DUMP="${CS}/results/paper_viz/locogs_highrate_train_00001"
 DUMP_RDO="${CS}/results/paper_viz/rdo_gaussian_highrate_train_00001"
 ERROR_OUT="${CS}/results/paper_viz/error_centers_train"
 CURVE_OUT="${CS}/results/comparison_train/tandt_baseline.png"
+CURVE_OUT_IMPROVE1="${CS}/results/comparison_train/tandt_baseline_improve1.png"
 CURVE_OUT_IMPROVE2="${CS}/results/comparison_train/tandt_baseline_improve2.png"
 
 GPU="${GPU:-3}"
@@ -68,6 +71,14 @@ cd "${CS}"
   --window 500 \
   --out "${CURVE_OUT}"
 
+echo "[3a/4] training curves baseline / +RRGS / +RRGS2"
+"${PY_CS}" scripts/plot_loss_curves.py \
+  --csv "${BASELINE_MODEL}/train_metrics.csv:baseline:#FF8C00" \
+  --csv "${FINAL_MODEL}/train_log.csv:+three_axis_densify+RRGS:#0F4D92:dashed" \
+  --csv "${CRGS1_TRAIN_MODEL}/train_log.csv:+three_axis_densify+RRGS2:#9A4D8E" \
+  --window 500 \
+  --out "${CURVE_OUT_IMPROVE1}"
+
 echo "[3b/4] training curves baseline / improve1 / improve2 (structure <=15000)"
 "${PY_CS}" scripts/plot_loss_curves.py \
   --csv "${BASELINE_MODEL}/train_metrics.csv:baseline:#FF8C00" \
@@ -76,19 +87,19 @@ echo "[3b/4] training curves baseline / improve1 / improve2 (structure <=15000)"
   --window 500 \
   --out "${CURVE_OUT_IMPROVE2}"
 
-echo "[4/4] GT / L1 error / Gaussian centers"
+echo "[4/4] rendered view / L1 error / Gaussian centers"
 cd "${CS}"
 "${PY_CS}" scripts/visualize_error_and_centers.py \
   --gpu "${GPU}" \
   --baseline_model "${BASELINE_MODEL}" \
   --source_path "${SOURCE}" \
   --image_name 00001 \
-  --ours_model "${IMPROVEV1_MODEL}:improvev1" \
-  --precomputed "${DUMP}:LocoGS" \
-  --precomputed "${DUMP_RDO}:RDO-Gaussian" \
+  --ours_model "${IMPROVEV1_MODEL}:+multi_cue_densify" \
+  --ours_model "${FINAL_MODEL}:+multi_cue_densify+causal residual compression" \
   --out "${ERROR_OUT}"
 
 echo "done"
 echo "  ${ERROR_OUT}.png"
 echo "  ${CURVE_OUT}"
+echo "  ${CURVE_OUT_IMPROVE1}"
 echo "  ${CURVE_OUT_IMPROVE2}"

@@ -11,7 +11,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from utils.grouping import build_geometry_groups
+from densification.spatial_grouping import build_spatial_groups
 
 
 def _config():
@@ -54,34 +54,34 @@ def _structured_blobs(n_per=20, seed=0, include_noise=False):
 
 
 def test_structured_blobs_form_three_compact_groups():
-    result = build_geometry_groups(*_structured_blobs(), config=_config())
+    result = build_spatial_groups(*_structured_blobs(), config=_config())
     assert result.stats["n_dbscan_clusters"] == 3
     assert result.stats["n_geometry_groups"] == 3
     assert result.stats["n_noise"] == 0
-    assert torch.equal(torch.unique(result.geometry_group_id), torch.arange(3, dtype=torch.int32))
-    assert bool(result.geometry_is_cluster.all())
+    assert torch.equal(torch.unique(result.spatial_group_id), torch.arange(3, dtype=torch.int32))
+    assert bool(result.spatial_is_cluster.all())
 
 
 def test_noise_is_covered_by_singleton_group():
     inputs = _structured_blobs(include_noise=True)
-    result = build_geometry_groups(*inputs, config=_config())
+    result = build_spatial_groups(*inputs, config=_config())
     n_points = int(inputs[0].shape[0])
-    assert result.geometry_group_id.shape == (n_points,)
-    assert bool((result.geometry_group_id >= 0).all())
-    assert not bool(result.geometry_is_cluster[-1])
+    assert result.spatial_group_id.shape == (n_points,)
+    assert bool((result.spatial_group_id >= 0).all())
+    assert not bool(result.spatial_is_cluster[-1])
     assert result.stats["n_noise"] == 1
     assert result.stats["n_geometry_groups"] == 4
-    assert int(torch.unique(result.geometry_group_id).numel()) == 4
+    assert int(torch.unique(result.spatial_group_id).numel()) == 4
 
 
 def test_empty_cloud_has_valid_empty_assignment():
-    result = build_geometry_groups(
+    result = build_spatial_groups(
         torch.empty(0, 3),
         torch.empty(0, 3),
         torch.empty(0, 3),
         torch.empty(0, 4),
         config=_config(),
     )
-    assert result.geometry_group_id.dtype == torch.int32
-    assert result.geometry_is_cluster.dtype == torch.bool
+    assert result.spatial_group_id.dtype == torch.int32
+    assert result.spatial_is_cluster.dtype == torch.bool
     assert result.stats["n_geometry_groups"] == 0

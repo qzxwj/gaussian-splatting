@@ -1,0 +1,67 @@
+{
+  "method": {
+    "training": "three-axis densify, 0-30000 from scratch",
+    "geometry": "rr_context_v3_causal",
+    "appearance": "causal",
+    "preset": "quality20",
+    "progressive_refinement": false
+  },
+  "created_at": "2026-08-29",
+  "size_unit": "bytes",
+  "scenes": {
+    "tandt_train": {
+      "output": "outputs/tandt_train_rrgs2_v3_causal_gpu1_20260829_080710",
+      "bitstream": "bitstreams/model.rrgs",
+      "sha256": "179e7fcc3016e0722d2991ac4ca6ed784aac8a6103e56a1eee597e7bd5eaa496",
+      "bytes": 19968970,
+      "gaussians": 775343,
+      "psnr": 21.927597045898438,
+      "ssim": 0.8142381906509399,
+      "lpips": 0.20885580778121948
+    },
+    "tandt_truck": {
+      "output": "outputs/tandt_truck_rrgs2_v3_causal_gpu2_20260829_080710",
+      "bitstream": "bitstreams/model.rrgs",
+      "sha256": "057dc222aba5973c1fb2e66071793fabd0faf9645fc6eb12e1dd86f38fdfadec",
+      "bytes": 20445292,
+      "gaussians": 784180,
+      "psnr": 25.272342681884766,
+      "ssim": 0.8781000971794128,
+      "lpips": 0.1606377810239792
+    },
+    "deepblending_playroom": {
+      "output": "outputs/blending_playroom_rrgs2_v3_causal_gpu3_20260829_080710",
+      "bitstream": "bitstreams/model.rrgs",
+      "sha256": "30259fffdd120191ca61d15a309838dc1b72c2c36570461cf7a992a51c3b231c",
+      "bytes": 24344336,
+      "gaussians": 949013,
+      "psnr": 30.066204071044922,
+      "ssim": 0.9103881120681763,
+      "lpips": 0.2514273524284363
+    },
+    "deepblending_drjohnson": {
+      "output": "outputs/blending_drjohnson_rrgs2_v3_causal_gpu6_20260829_080710",
+      "bitstream": "bitstreams/model.rrgs",
+      "sha256": "75af832aab4a5a1884464cec2ef9ee564505650759d23f42a35b01385f8c20f8",
+      "bytes": 28928108,
+      "gaussians": 1143124,
+      "psnr": 29.486730575561523,
+      "ssim": 0.9052618741989136,
+      "lpips": 0.2483208328485489
+    }
+  },
+  "dataset_averages": {
+    "tanks_and_temples": {
+      "bytes": 20207131,
+      "psnr": 23.5999698638916,
+      "ssim": 0.8461691439151764,
+      "lpips": 0.18474679440259933
+    },
+    "deep_blending": {
+      "bytes": 26636222,
+      "psnr": 29.776467323303223,
+      "ssim": 0.9078249931335449,
+      "lpips": 0.24987409263849258
+    }
+  }
+}
